@@ -1,5 +1,16 @@
 const EMBEDDING_URL = 'https://api.openai.com/v1/embeddings';
+// Configurable so a project without access to text-embedding-3-small can point
+// at a model it can use; the rest of the app keeps working either way.
+const EMBEDDING_MODEL = process.env.OPENAI_EMBEDDING_MODEL || 'text-embedding-3-small';
 let _cfg = { apiKey: process.env.OPENAI_API_KEY || '', loadedAt: 0 };
+// When the project cannot access the model (403/404 model_not_found), stop
+// calling the API for a cooldown instead of failing on every report and search.
+let _disabled = { until: 0, reason: '' };
+const DISABLED_COOLDOWN_MS = 30 * 60 * 1000;
+
+function embeddingsDisabled() {
+  return Date.now() < _disabled.until;
+}
 
 async function loadConfig() {
   const now = Date.now();
@@ -13,16 +24,32 @@ async function loadConfig() {
 }
 
 async function generateEmbedding(text) {
+  if (embeddingsDisabled()) {
+    const e = new Error(`Embeddings temporarily disabled: ${_disabled.reason}`);
+    e.code = 'EMBEDDINGS_DISABLED';
+    throw e;
+  }
   await loadConfig();
   if (!_cfg.apiKey) throw new Error('OpenAI API key not configured');
   const resp = await fetch(EMBEDDING_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${_cfg.apiKey}` },
-    body: JSON.stringify({ model: 'text-embedding-3-small', input: text })
+    body: JSON.stringify({ model: EMBEDDING_MODEL, input: text })
   });
   if (!resp.ok) {
     const err = await resp.text();
-    throw new Error(`Embedding API error: ${resp.status} ${err}`);
+    // Missing model access is a configuration issue, not a transient error:
+    // back off and tell the operator once instead of logging on every call.
+    if (resp.status === 403 || resp.status === 404 || /model_not_found|does not have access/i.test(err)) {
+      _disabled = {
+        until: Date.now() + DISABLED_COOLDOWN_MS,
+        reason: `model ${EMBEDDING_MODEL} unavailable (${resp.status})`
+      };
+      console.warn(`[Embedding] Disabled for 30 minutes: ${_disabled.reason}. Set OPENAI_EMBEDDING_MODEL to an embedding model this project can access; semantic search will use keyword matching meanwhile.`);
+    }
+    const e = new Error(`Embedding API error: ${resp.status} ${err}`);
+    if (embeddingsDisabled()) e.code = 'EMBEDDINGS_DISABLED';
+    throw e;
   }
   const data = await resp.json();
   return data.data[0].embedding;
@@ -134,7 +161,16 @@ function buildCkpiChunkText(kpis, summary) {
  */
 async function searchSimilarReports(companyId, query, { type, limit = 5, threshold = 0.4, rerank = false } = {}) {
   const { prisma } = require('../utils/prismaClient');
-  const queryEmbedding = await generateEmbedding(query);
+  // Degrade to keyword-only search when the project cannot use the embedding
+  // model, instead of failing the whole semantic layer.
+  let queryEmbedding = null;
+  try {
+    queryEmbedding = await generateEmbedding(query);
+  } catch (e) {
+    if (e.code !== 'EMBEDDINGS_DISABLED') {
+      console.warn('[Embedding] Query embedding failed; using keyword search:', e.message);
+    }
+  }
 
   const where = {};
   if (companyId) where.companyId = companyId;
@@ -144,10 +180,11 @@ async function searchSimilarReports(companyId, query, { type, limit = 5, thresho
   if (!embeddings.length) return [];
 
   const results = embeddings.map(e => {
-    const vectorSim = cosineSimilarity(queryEmbedding, JSON.parse(e.embedding));
+    const vectorSim = queryEmbedding ? cosineSimilarity(queryEmbedding, JSON.parse(e.embedding)) : 0;
     const kwSim = keywordScore(query, e.summary, e.topic);
     // Weighted hybrid: vector dominates, keyword boosts exact-term matches.
-    const score = vectorSim * 0.7 + kwSim * 0.3;
+    // Without a query vector, keyword similarity is the only signal.
+    const score = queryEmbedding ? vectorSim * 0.7 + kwSim * 0.3 : kwSim;
     return {
       reportId: e.reportId,
       key: e.key,
@@ -160,8 +197,10 @@ async function searchSimilarReports(companyId, query, { type, limit = 5, thresho
     };
   });
 
+  // Keyword-only scores are naturally lower than vector hybrids.
+  const effectiveThreshold = queryEmbedding ? threshold : Math.min(threshold, 0.15);
   const hybrid = results
-    .filter(r => r.score >= threshold)
+    .filter(r => r.score >= effectiveThreshold)
     .sort((a, b) => b.score - a.score);
 
   // Optional LLM cross-encoder-style rerank: pull a larger candidate window (top 20),
@@ -183,10 +222,15 @@ async function searchSimilarReports(companyId, query, { type, limit = 5, thresho
   return hybrid.slice(0, limit);
 }
 
-async function ensureReportEmbeddings(companyId) {
+async function ensureReportEmbeddings(companyId, personalProfileId = null) {
+  if (embeddingsDisabled()) {
+    return { created: 0, updated: 0, skipped: true, reason: _disabled.reason };
+  }
   const { prisma } = require('../utils/prismaClient');
 
-  const whereFilter = companyId ? { userTest: { companyId } } : {};
+  const whereFilter = companyId
+    ? { userTest: { companyId } }
+    : (personalProfileId ? { userTest: { personalProfileId } } : {});
   const reports = await prisma.report.findMany({
     where: whereFilter,
     select: { id: true, summary: true, kpis: true, detailedAnalysis: true }
@@ -226,7 +270,7 @@ async function ensureReportEmbeddings(companyId) {
   if (!candidates.length) return;
 
   const existing = await prisma.reportEmbedding.findMany({
-    where: { companyId },
+    where: companyId ? { companyId } : (personalProfileId ? { personalProfileId } : {}),
     select: { id: true, reportId: true, type: true, summary: true }
   });
   const existingByKey = new Map(existing.map(e => [`${e.reportId}:${e.type}`, e]));
@@ -250,11 +294,19 @@ async function ensureReportEmbeddings(companyId) {
     for (let i = 0; i < missing.length; i += batchSize) {
       const batch = missing.slice(i, i + batchSize);
       const texts = batch.map(item => item.summary);
-      const embeddings = await Promise.all(texts.map(t => generateEmbedding(t)));
+      let embeddings;
+      try {
+        embeddings = await Promise.all(texts.map(t => generateEmbedding(t)));
+      } catch (e) {
+        // Missing model access must not surface as a report error.
+        console.warn('[Embedding] Skipping report embeddings:', e.message);
+        return { created: 0, updated: 0, skipped: true, reason: e.message };
+      }
 
       await prisma.reportEmbedding.createMany({
         data: batch.map((item, idx) => ({
-          companyId,
+          companyId: companyId || null,
+          personalProfileId: personalProfileId || null,
           reportId: item.reportId,
           key: item.key,
           type: item.type,
@@ -273,7 +325,14 @@ async function ensureReportEmbeddings(companyId) {
     for (let i = 0; i < changed.length; i += batchSize) {
       const batch = changed.slice(i, i + batchSize);
       const texts = batch.map(item => item.summary);
-      const embeddings = await Promise.all(texts.map(t => generateEmbedding(t)));
+      let embeddings;
+      try {
+        embeddings = await Promise.all(texts.map(t => generateEmbedding(t)));
+      } catch (e) {
+        // Missing model access must not surface as a report error.
+        console.warn('[Embedding] Skipping report embeddings:', e.message);
+        return { created: 0, updated: 0, skipped: true, reason: e.message };
+      }
 
       await Promise.all(batch.map((item, idx) =>
         prisma.reportEmbedding.update({

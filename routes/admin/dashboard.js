@@ -13,6 +13,7 @@ router.post('/query', authRequired, superAdminOnly, adminQueryLimiter, controlle
 router.post('/query/stream', authRequired, superAdminOnly, adminQueryLimiter, controller.querySystemDataStream);
 router.get('/problem-solution-overview', authRequired, superAdminOnly, controller.getProblemSolutionOverview);
 router.post('/assign-clusters', authRequired, superAdminOnly, controller.assignClusters);
+router.post('/recluster', authRequired, superAdminOnly, controller.recluster);
 router.get('/conversations', authRequired, superAdminOnly, controller.getAiConversations);
 router.get('/conversations/:id', authRequired, superAdminOnly, controller.getAiConversation);
 router.delete('/conversations/:id', authRequired, superAdminOnly, controller.deleteAiConversation);

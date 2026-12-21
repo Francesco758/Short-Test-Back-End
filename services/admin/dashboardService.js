@@ -554,7 +554,6 @@ You can generate charts or images when they would help visualize the global tren
       return await new Promise((resolve, reject) => {
         let answer = '';
         streamChatCompletion({
-          model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
           messages: [
             { role: 'system', content: system },
             ...history,
@@ -580,7 +579,6 @@ You can generate charts or images when they would help visualize the global tren
 
     // Use enhanced GPT service with tools for chart/image generation
     const { content: answer, toolOutputs } = await runChatWithTools({
-      model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
       messages: [
         { role: 'system', content: system },
         ...history,
@@ -621,7 +619,6 @@ You can generate charts or images when they would help visualize the global tren
     return new Promise((resolve, reject) => {
       let answer = '';
       streamChatCompletion({
-        model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: `${content}\n\nQuestion: ${question}` }
@@ -654,9 +651,11 @@ function buildSystemSummary(companies, users, tests, assignments, psOverview = n
     if (a.status === 'COMPLETED') metrics.completed++; else if (a.status === 'IN_PROGRESS') metrics.inProgress++;
 
     if (final != null && a.companyId) {
-      if (!companyScoreMap[a.companyId]) companyScoreMap[a.companyId] = { sum: 0, count: 0 };
+      if (!companyScoreMap[a.companyId]) companyScoreMap[a.companyId] = { sum: 0, count: 0, impactSum: 0, impactCount: 0 };
       companyScoreMap[a.companyId].sum += final;
       companyScoreMap[a.companyId].count += 1;
+      const impact = a.report?.kpis?.components?.impact ?? null;
+      if (impact != null) { companyScoreMap[a.companyId].impactSum += impact; companyScoreMap[a.companyId].impactCount += 1; }
     }
     
     // Anonymized row for global patterns analysis
@@ -674,25 +673,30 @@ function buildSystemSummary(companies, users, tests, assignments, psOverview = n
   
   if (finals.length) metrics.avgFinal = Math.round(finals.reduce((s, v) => s + v, 0) / finals.length);
 
-  // Pre-ranked companies by average CKPI (anonymized)
+  // Pre-ranked companies by average CKPI (anonymized), with impact tracked alongside
   const companyRankings = Object.entries(companyScoreMap)
     .map(([id, data]) => ({
       companyId: id,
       avgScore: Math.round(data.sum / data.count),
+      avgImpact: data.impactCount ? Math.round(data.impactSum / data.impactCount) : null,
       reportCount: data.count
     }))
     .sort((a, b) => b.avgScore - a.avgScore);
   const topCompaniesByScore = companyRankings.map((c, i) => ({
     label: `Company ${String.fromCharCode(65 + i)}`,
     avgScore: c.avgScore,
+    avgImpact: c.avgImpact,
     reportCount: c.reportCount
   }));
+  // Same anonymized labels, re-ordered by impact so "Company A" stays consistent
+  const topCompaniesByImpact = [...topCompaniesByScore].sort((a, b) => (b.avgImpact ?? -1) - (a.avgImpact ?? -1));
 
   return {
     metrics,
     aggregatedPatterns: rows.slice(0, 200),
     problemSolutionOverview: psOverview,
-    topCompaniesByScore
+    topCompaniesByScore,
+    topCompaniesByImpact
   };
 }
 
@@ -707,20 +711,27 @@ function tryDeterministicAdminAnswer(question, summary) {
   const metrics = summary.metrics || {};
   const psOverview = summary.problemSolutionOverview || {};
   const topCompanies = summary.topCompaniesByScore || [];
+  const topCompaniesByImpact = summary.topCompaniesByImpact || [];
+  // Plural-aware, phrasing-tolerant matchers. Previously these checked the singular
+  // substring 'company' (which does NOT match "companies") and only counted on
+  // 'how many'/'total', so common questions fell through to the semantic layer and
+  // returned "Count: 0" against the anonymized summary.
+  const isCount = ['how many', 'total', 'number of', 'count of'].some(k => q.includes(k));
+  const hasCompany = q.includes('compan') || q.includes('organization');
 
-  if ((q.includes('how many') || q.includes('total')) && q.includes('company')) {
+  if (isCount && hasCompany) {
     return { intent: 'total_companies', answer: `There are currently **${metrics.totalCompanies}** active companies on the platform.` };
   }
 
-  if ((q.includes('how many') || q.includes('total')) && q.includes('user')) {
+  if (isCount && q.includes('user')) {
     return { intent: 'total_users', answer: `There are currently **${metrics.totalUsers}** active users across all companies.` };
   }
 
-  if ((q.includes('how many') || q.includes('total')) && q.includes('test')) {
+  if (isCount && q.includes('test')) {
     return { intent: 'total_tests', answer: `There are **${metrics.totalTests}** tests and **${metrics.totalAssignments}** total user test assignments across the platform.` };
   }
 
-  if ((q.includes('how many') || q.includes('total')) && (q.includes('report') || q.includes('assignment'))) {
+  if (isCount && (q.includes('report') || q.includes('assignment'))) {
     return { intent: 'total_assignments', answer: `There are **${metrics.totalAssignments}** total user test assignments across all companies.` };
   }
 
@@ -744,7 +755,16 @@ function tryDeterministicAdminAnswer(question, summary) {
     };
   }
 
-  if ((q.includes('top') || q.includes('best') || q.includes('highest')) && (q.includes('company') || q.includes('organization'))) {
+  if ((q.includes('top') || q.includes('best') || q.includes('highest')) && hasCompany && q.includes('impact')) {
+    const rows = topCompaniesByImpact.filter(c => c.avgImpact != null).slice(0, 5);
+    if (!rows.length) return { intent: 'top_companies_impact', answer: 'No company impact data is available yet.' };
+    return {
+      intent: 'top_companies_impact',
+      answer: ['Top companies by average impact score:', ...rows.map((c, idx) => `${idx + 1}. **${c.label}** — avg impact **${c.avgImpact}** (avg CKPI ${c.avgScore}, ${c.reportCount} reports)`)].join('\n')
+    };
+  }
+
+  if ((q.includes('top') || q.includes('best') || q.includes('highest')) && hasCompany) {
     const rows = topCompanies.slice(0, 5);
     if (!rows.length) return { intent: 'top_companies', answer: 'No company scoring data is available yet.' };
     return {
@@ -753,7 +773,7 @@ function tryDeterministicAdminAnswer(question, summary) {
     };
   }
 
-  if ((q.includes('bottom') || q.includes('worst') || q.includes('lowest')) && (q.includes('company') || q.includes('organization'))) {
+  if ((q.includes('bottom') || q.includes('worst') || q.includes('lowest')) && hasCompany) {
     const rows = [...topCompanies].reverse().slice(0, 5);
     if (!rows.length) return { intent: 'bottom_companies', answer: 'No company scoring data is available yet.' };
     return {
@@ -762,7 +782,7 @@ function tryDeterministicAdminAnswer(question, summary) {
     };
   }
 
-  if ((q.includes('all') || q.includes('list') || q.includes('show')) && (q.includes('company') || q.includes('organization')) && (q.includes('score') || q.includes('ckpi') || q.includes('ranked'))) {
+  if ((q.includes('all') || q.includes('list') || q.includes('show')) && hasCompany && (q.includes('score') || q.includes('ckpi') || q.includes('ranked'))) {
     if (!topCompanies.length) return { intent: 'all_companies_ranked', answer: 'No company scoring data is available yet.' };
     return {
       intent: 'all_companies_ranked',

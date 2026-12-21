@@ -1,18 +1,36 @@
 const { prisma } = require('../utils/prismaClient');
 
-async function getTeamProblems(companyId) {
+async function getTeamProblems(companyId, { search = '', global = false } = {}) {
+  const q = String(search || '').trim();
+  const where = {};
+  if (!global && companyId) where.companyId = companyId;
+  if (q) {
+    where.OR = [
+      { topic: { contains: q, mode: 'insensitive' } },
+      { description: { contains: q, mode: 'insensitive' } }
+    ];
+  }
   return prisma.teamProblem.findMany({
-    where: { companyId },
+    where,
     orderBy: { frequency: 'desc' },
-    take: 20
+    take: q ? 50 : 20
   });
 }
 
-async function getTeamSolutions(companyId, userId) {
+async function getTeamSolutions(companyId, userId, { search = '', global = false } = {}) {
+  const q = String(search || '').trim();
+  const where = {};
+  if (!global && companyId) where.companyId = companyId;
+  if (q) {
+    where.OR = [
+      { topic: { contains: q, mode: 'insensitive' } },
+      { description: { contains: q, mode: 'insensitive' } }
+    ];
+  }
   const solutions = await prisma.teamSolution.findMany({
-    where: { companyId },
+    where,
     orderBy: { createdAt: 'desc' },
-    take: 20,
+    take: q ? 50 : 20,
     include: {
       problem: { select: { topic: true } },
       likes: { select: { userId: true } }
@@ -30,6 +48,26 @@ async function getTeamSolutions(companyId, userId) {
     likes: s.likes.length,
     likedByMe: s.likes.some(l => l.userId === userId)
   }));
+}
+
+/**
+ * Look up a single problem/solution for the "start" actions. Company users are
+ * limited to their own company; Personal (individual) profiles search the
+ * global Observatory set (all companies). Returning a row by id avoids the old
+ * "must be in the top 20" restriction.
+ */
+async function findProblemForStart(problemId, { companyId = null, global = false } = {}) {
+  const id = parseInt(problemId, 10);
+  if (!Number.isFinite(id)) return null;
+  const where = global ? { id } : { id, companyId };
+  return prisma.teamProblem.findFirst({ where });
+}
+
+async function findSolutionForStart(solutionId, { companyId = null, global = false } = {}) {
+  const id = parseInt(solutionId, 10);
+  if (!Number.isFinite(id)) return null;
+  const where = global ? { id } : { id, companyId };
+  return prisma.teamSolution.findFirst({ where });
 }
 
 async function toggleLike(solutionId, userId) {
@@ -58,7 +96,7 @@ function generateClusterId(topic) {
     .substring(0, 100) || null;
 }
 
-async function extractFromEvaluation(evaluationResult, companyId, userId) {
+async function extractFromEvaluation(evaluationResult, companyId, userId, personalProfileId = null) {
   const {
     problem_key, problem_topic, problem_summary,
     problem_cluster, solution_key, solution_topic,
@@ -66,11 +104,17 @@ async function extractFromEvaluation(evaluationResult, companyId, userId) {
   } = evaluationResult || {};
 
   if (!problem_key || problem_key === 'UNKNOWN') return;
+  if (!companyId && !personalProfileId) return;
+
+  const problemWhere = personalProfileId
+    ? { personalProfileId_key: { personalProfileId, key: problem_key } }
+    : { companyId_key: { companyId, key: problem_key } };
+  const problemScope = personalProfileId ? { personalProfileId } : { companyId };
 
   const problem = await prisma.teamProblem.upsert({
-    where: { companyId_key: { companyId, key: problem_key } },
+    where: problemWhere,
     create: {
-      companyId,
+      ...problemScope,
       key: problem_key,
       topic: problem_topic || 'Unknown Problem',
       description: problem_summary || problem_topic || '',
@@ -98,10 +142,13 @@ async function extractFromEvaluation(evaluationResult, companyId, userId) {
   }
 
   if (solution_key && solution_key !== 'UNKNOWN') {
+    const solutionWhere = personalProfileId
+      ? { personalProfileId_key: { personalProfileId, key: solution_key } }
+      : { companyId_key: { companyId, key: solution_key } };
     await prisma.teamSolution.upsert({
-      where: { companyId_key: { companyId, key: solution_key } },
+      where: solutionWhere,
       create: {
-        companyId,
+        ...problemScope,
         problemId: problem.id,
         key: solution_key,
         topic: solution_topic || 'Unknown Solution',
@@ -123,7 +170,7 @@ async function extractFromEvaluation(evaluationResult, companyId, userId) {
 async function startTeamTest(user, context) {
   const { brief, title } = context;
 
-  const customTest = await prisma.test.findFirst({
+  let customTest = await prisma.test.findFirst({
     where: {
       isCustom: true,
       status: 'ACTIVE',
@@ -135,6 +182,13 @@ async function startTeamTest(user, context) {
   });
 
   if (!customTest) {
+    // Personal/individual profiles may not have a company-scoped custom test;
+    // fall back to any active custom test so "Join a problem" / "Improve a
+    // solution" work for them too.
+    customTest = await prisma.test.findFirst({ where: { isCustom: true, status: 'ACTIVE' } });
+  }
+
+  if (!customTest) {
     throw new Error('No custom test configured for your team. Contact your admin.');
   }
 
@@ -142,7 +196,8 @@ async function startTeamTest(user, context) {
     data: {
       userId: user.id,
       testId: customTest.id,
-      companyId: user.companyId,
+      companyId: user.companyId || null,
+      personalProfileId: user.personalProfile ? user.personalProfile.id : null,
       status: 'IN_PROGRESS',
       brief,
       startedAt: new Date(),
@@ -171,6 +226,8 @@ async function startTeamTest(user, context) {
 module.exports = {
   getTeamProblems,
   getTeamSolutions,
+  findProblemForStart,
+  findSolutionForStart,
   toggleLike,
   extractFromEvaluation,
   startTeamTest

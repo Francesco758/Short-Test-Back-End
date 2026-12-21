@@ -55,37 +55,35 @@ function summarizePending(userTests) {
  * - Guests: only the tests the company opened to guests (existing behaviour).
  */
 async function getAvailableStandardTests(user) {
-  if (!user?.companyId) {
+  const isPersonal = !!user?.personalProfile;
+  if (!user?.companyId && !isPersonal) {
     return { tests: [], ...summarizePending([]) };
   }
 
-  // Identical for employees and guests: every non-custom ACTIVE test assigned
-  // to the company. Guests are already gated at login (Company.guestMode), so
-  // no per-test filter is needed here.
-  const companyTestWhere = {
-    companyId: user.companyId,
-    test: { isCustom: false, status: 'ACTIVE', deletedAt: null }
-  };
+  // Company users: every non-custom ACTIVE test assigned to their company.
+  // Personal users: every non-custom ACTIVE test in the PersonalTest pool
+  // (managed by Admin > Tests > Bulk Assign > Assign Personal).
+  const testSelect = { id: true, title: true, description: true, settings: true };
+  const assignedRows = isPersonal
+    ? await prisma.personalTest.findMany({
+        where: { test: { isCustom: false, status: 'ACTIVE', deletedAt: null } },
+        include: { test: { select: testSelect } },
+        orderBy: { assignedAt: 'desc' }
+      })
+    : await prisma.companyTest.findMany({
+        where: { companyId: user.companyId, test: { isCustom: false, status: 'ACTIVE', deletedAt: null } },
+        include: { test: { select: testSelect } },
+        orderBy: { assignedAt: 'desc' }
+      });
 
-  const [companyTests, userTests] = await Promise.all([
-    prisma.companyTest.findMany({
-      where: companyTestWhere,
-      include: {
-        test: {
-          select: { id: true, title: true, description: true, settings: true }
-        }
-      },
-      orderBy: { assignedAt: 'desc' }
-    }),
-    prisma.userTest.findMany({
-      where: { userId: user.id },
-      select: { id: true, testId: true, status: true, assignedAt: true, startedAt: true, completedAt: true },
-      orderBy: { assignedAt: 'desc' }
-    })
-  ]);
+  const userTests = await prisma.userTest.findMany({
+    where: { userId: user.id },
+    select: { id: true, testId: true, status: true, assignedAt: true, startedAt: true, completedAt: true },
+    orderBy: { assignedAt: 'desc' }
+  });
 
-  const tests = companyTests.map((companyTest) => {
-    const mine = userTests.filter(ut => ut.testId === companyTest.test.id);
+  const tests = assignedRows.map((assigned) => {
+    const mine = userTests.filter(ut => ut.testId === assigned.test.id);
     const pending = mine.filter(ut => PENDING_TEST_STATUSES.includes(ut.status));
     const inProgress = pending.find(ut => ut.status === 'IN_PROGRESS') || null;
     const completedCount = mine.filter(ut => ut.status === 'COMPLETED').length;
@@ -96,10 +94,10 @@ async function getAvailableStandardTests(user) {
       : (pending.length ? 'PENDING' : (completedCount ? 'COMPLETED' : 'NOT_STARTED'));
 
     return {
-      testId: companyTest.test.id,
-      title: companyTest.test.title,
-      description: companyTest.test.description,
-      estimatedDuration: companyTest.test.settings?.estimatedDuration || null,
+      testId: assigned.test.id,
+      title: assigned.test.title,
+      description: assigned.test.description,
+      estimatedDuration: assigned.test.settings?.estimatedDuration || null,
       state,
       pendingCount: pending.length,
       completedCount,
@@ -117,8 +115,8 @@ async function getAvailableStandardTests(user) {
  * evaluation, report generation and company data aggregation are untouched.
  */
 async function launchStandardTest({ user, testId = null, source = null, context = null }) {
-  if (!user?.companyId) {
-    throw new ValidationError('You need to belong to a company to start a shorTest');
+  if (!user?.companyId && !user?.personalProfile) {
+    throw new ValidationError('You need a profile to start a shorTest');
   }
 
   const available = await getAvailableStandardTests(user);
@@ -170,7 +168,8 @@ async function launchStandardTest({ user, testId = null, source = null, context 
       data: {
         userId: user.id,
         testId: target.testId,
-        companyId: user.companyId,
+        companyId: user.companyId || null,
+        personalProfileId: user.personalProfile ? user.personalProfile.id : null,
         status: 'ASSIGNED',
         assignedAt: new Date(),
         source: 'self'

@@ -1,4 +1,5 @@
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
+const RESPONSES_URL = 'https://api.openai.com/v1/responses';
 const IMAGES_URL = 'https://api.openai.com/v1/images/generations';
 const { prisma } = require('../utils/prismaClient');
 const { recordUsage } = require('./usageService');
@@ -7,7 +8,7 @@ const OPENAI_API_KEY_KEY = 'openai_api_key';
 const OPENAI_MODEL_KEY = 'openai_model';
 let _cfg = {
   apiKey: process.env.OPENAI_API_KEY || '',
-  model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
+  model: process.env.OPENAI_STREAM_MODEL || 'gpt-6-luna',
   loadedAt: 0
 };
 
@@ -31,6 +32,64 @@ async function loadConfigIfStale() {
     }
   }
   return _cfg;
+}
+
+/**
+ * Returns the currently active model (DB SystemSetting > env > default).
+ * Useful for metadata/reporting without triggering a config reload.
+ */
+function getActiveModel() {
+  return _cfg.model;
+}
+
+/**
+ * Reasoning models (OpenAI o-series, gpt-5, gpt-6 families) reject a custom
+ * `temperature` and cannot combine function tools with reasoning on
+ * /chat/completions. They require the /responses API for tool use and
+ * `max_completion_tokens` instead of `max_tokens`.
+ */
+function isReasoningModel(model) {
+  const m = String(model || '').toLowerCase();
+  return /^(o[0-9](?:-|$)|gpt-5|gpt-6)/.test(m);
+}
+
+function reasoningEffort() {
+  return process.env.OPENAI_REASONING_EFFORT || 'medium';
+}
+
+/** Convert nested chat-style tools to the flat /responses function tool format. */
+function toResponsesTools(tools) {
+  return (tools || []).map(t => {
+    if (t && t.type === 'function' && t.function) {
+      return {
+        type: 'function',
+        name: t.function.name,
+        description: t.function.description,
+        parameters: t.function.parameters,
+        strict: t.function.strict != null ? t.function.strict : false
+      };
+    }
+    return t;
+  });
+}
+
+/** Convert chat-style messages into { instructions, input } for the /responses API. */
+function toResponsesConversation(messages) {
+  const systemParts = [];
+  const input = [];
+  for (const m of messages || []) {
+    if (!m) continue;
+    const content = typeof m.content === 'string' ? m.content : (m.content != null ? JSON.stringify(m.content) : '');
+    if (m.role === 'system' || m.role === 'developer') {
+      if (content) systemParts.push(content);
+    } else if (m.role === 'tool') {
+      // Defensive: stray tool messages become user context.
+      input.push({ role: 'user', content });
+    } else {
+      input.push({ role: m.role, content });
+    }
+  }
+  return { instructions: systemParts.join('\n\n'), input };
 }
 
 if (!_cfg.apiKey) {
@@ -121,15 +180,21 @@ function summarizeToolOutput(output) {
   }
 }
 
-async function streamChatCompletion({ model = 'gpt-4o-mini', messages = [], temperature = 0.7, onChunk, onDone, onError, context, onUsage }) {
+async function streamChatCompletion({ model = null, messages = [], temperature = 0.7, onChunk, onDone, onError, context, onUsage }) {
   await loadConfigIfStale();
   if (!_cfg.apiKey) {
     const err = new Error('OPENAI_API_KEY not configured');
-    if (onError) onError(err);
+    // Deliver through the callback channel only. Throwing as well would reject
+    // the returned promise that callback-style callers never handle,
+    // causing an unhandled rejection / process crash.
+    if (onError) { onError(err); return; }
     throw err;
   }
 
-  const body = { model: model || _cfg.model, messages, temperature, stream: true, stream_options: { include_usage: true } };
+  const activeModel = model || _cfg.model;
+  const body = { model: activeModel, messages, stream: true, stream_options: { include_usage: true } };
+  // Reasoning models only accept the default temperature; omit it for them.
+  if (!isReasoningModel(activeModel)) body.temperature = temperature;
 
   const res = await fetchWithRetries(OPENAI_URL, {
     method: 'POST',
@@ -143,7 +208,7 @@ async function streamChatCompletion({ model = 'gpt-4o-mini', messages = [], temp
   if (!res.ok) {
     const text = await res.text();
     const err = new Error(`OpenAI stream error: ${res.status} ${text}`);
-    if (onError) onError(err);
+    if (onError) { onError(err); return; }
     throw err;
   }
 
@@ -191,11 +256,24 @@ async function streamChatCompletion({ model = 'gpt-4o-mini', messages = [], temp
   if (onDone) onDone();
 }
 
-async function evaluateAnswer({ model = 'gpt-4o-mini', messages = [], temperature = 0.0, max_tokens = 300, context }) {
+async function evaluateAnswer({ model = null, messages = [], temperature = 0.0, max_tokens = 300, context }) {
   await loadConfigIfStale();
   if (!_cfg.apiKey) throw new Error('OPENAI_API_KEY not configured');
 
-  const body = { model: model || _cfg.model, messages, temperature, max_tokens, stream: false };
+  const activeModel = model || _cfg.model;
+  const body = { model: activeModel, messages, stream: false };
+  if (isReasoningModel(activeModel)) {
+    // Reasoning tokens are drawn from the SAME completion budget. A 2k budget
+    // was consumed by the reasoning pass on long transcripts, leaving an empty
+    // `content`, so the evaluator reported "Evaluation did not return JSON"
+    // twice and completion produced a zeroed report (and then failed to save it
+    // because `summary` was null). Give the evaluator enough room for reasoning
+    // plus the JSON payload.
+    body.max_completion_tokens = Math.max(Number(max_tokens) || 0, 8000);
+  } else {
+    body.temperature = temperature;
+    body.max_tokens = max_tokens;
+  }
 
   const res = await fetchWithRetries(OPENAI_URL, {
     method: 'POST',
@@ -238,7 +316,7 @@ async function evaluateAnswer({ model = 'gpt-4o-mini', messages = [], temperatur
  * Automatically executes tool calls and returns final assistant content plus any tool outputs.
  */
 async function runChatWithTools({
-  model = process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
+  model = null,
   messages = [],
   temperature = 0.7,
   tools = defaultTools(),
@@ -247,6 +325,13 @@ async function runChatWithTools({
 }) {
   await loadConfigIfStale();
   if (!_cfg.apiKey) throw new Error('OPENAI_API_KEY not configured');
+
+  const activeModel = model || _cfg.model;
+  // Reasoning models cannot use function tools on /chat/completions;
+  // route them through the /responses API which supports tools + reasoning together.
+  if (isReasoningModel(activeModel)) {
+    return runChatWithToolsResponses({ model: activeModel, messages, tools, maxIterations, context });
+  }
 
   const conversation = [...messages];
   let lastToolOutputs = [];
@@ -392,6 +477,127 @@ async function runChatWithTools({
 }
 
 /**
+ * Tool-calling loop for reasoning models via the /responses API.
+ * Uses previous_response_id chaining so assistant function_call items and
+ * reasoning state are carried across turns without resending the full history.
+ */
+async function runChatWithToolsResponses({ model, messages = [], tools = defaultTools(), maxIterations = 8, context }) {
+  const responsesTools = toResponsesTools(tools);
+  const { instructions, input } = toResponsesConversation(messages);
+  const executedToolCalls = new Map();
+  let lastToolOutputs = [];
+  let lastUsage = null;
+  let prevId = null;
+  // The /responses API requires a non-empty `input`. When a caller sends only
+  // system/instruction messages (e.g. the initial test kickoff in
+  // startTestConversation), `input` is empty and a raw '' triggers HTTP 400
+  // "One of input or previous_response_id ... must be provided", which left the
+  // opening assistant message blank. Seed a neutral kickoff turn instead.
+  let turnInput = input.length ? input : [{ role: 'user', content: 'Begin.' }];
+
+  for (let i = 0; i < maxIterations; i++) {
+    const body = {
+      model,
+      input: turnInput,
+      tools: responsesTools,
+      tool_choice: 'auto',
+      reasoning: { effort: reasoningEffort() },
+      store: true
+    };
+    if (i === 0 && instructions) body.instructions = instructions;
+    if (prevId) body.previous_response_id = prevId;
+
+    const res = await fetchWithRetries(RESPONSES_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${_cfg.apiKey}` },
+      body: JSON.stringify(body)
+    }, { retries: 2, timeoutMs: 60000 });
+
+    if (!res.ok) {
+      const text = await res.text();
+      console.error(`[GPT] OpenAI responses error: ${res.status}`, text);
+      throw new Error(`OpenAI responses error: ${res.status} ${text}`);
+    }
+
+    const payload = await res.json();
+    if (payload.id) prevId = payload.id;
+    if (payload.usage) {
+      lastUsage = {
+        promptTokens: payload.usage.input_tokens || 0,
+        completionTokens: payload.usage.output_tokens || 0,
+        totalTokens: payload.usage.total_tokens || 0,
+      };
+    }
+
+    const outputItems = Array.isArray(payload.output) ? payload.output : [];
+    const functionCalls = outputItems.filter(o => o.type === 'function_call');
+
+    // No tool calls: this is the final assistant message.
+    if (functionCalls.length === 0) {
+      const content = payload.output_text
+        || outputItems
+            .filter(o => o.type === 'message')
+            .map(o => (o.content || []).map(c => c.text || '').join(''))
+            .join('')
+        || '';
+      if (i > 0) console.log(`[GPT] Responses completed after ${i + 1} iterations.`);
+      if (lastUsage && context) {
+        recordUsage({ ...context, model, promptTokens: lastUsage.promptTokens, completionTokens: lastUsage.completionTokens, totalTokens: lastUsage.totalTokens, endpoint: 'runChatWithTools' });
+      }
+      return { content, toolOutputs: lastToolOutputs };
+    }
+
+    console.log(`[GPT] Responses iteration ${i + 1}: assistant requested ${functionCalls.length} tool call(s)`);
+    const outputsForNextTurn = [];
+    let executedAny = false;
+
+    for (const call of functionCalls) {
+      const name = call.name;
+      const argsText = call.arguments || '{}';
+      const callKey = `${name}:${argsText}`;
+      let output;
+      let args;
+
+      if (executedToolCalls.has(callKey)) {
+        const prev = executedToolCalls.get(callKey);
+        output = prev.output;
+        args = prev.args;
+        console.log(`[GPT] Responses: reusing duplicate tool call: ${callKey}`);
+      } else {
+        args = {};
+        try { args = JSON.parse(argsText); } catch { args = {}; }
+        output = await executeTool(name, args, context);
+        executedToolCalls.set(callKey, { name, args, output });
+        executedAny = true;
+      }
+
+      lastToolOutputs.push({ name, args, output });
+      outputsForNextTurn.push({
+        type: 'function_call_output',
+        call_id: call.call_id,
+        output: summarizeToolOutput(output)
+      });
+    }
+
+    if (!executedAny) {
+      console.warn(`[GPT] Responses: no new tool calls executed at iteration ${i + 1}. Breaking loop.`);
+      break;
+    }
+
+    turnInput = outputsForNextTurn;
+  }
+
+  console.warn(`[GPT] Responses: exceeded maxIterations (${maxIterations}). Returning partial response.`);
+  if (lastUsage && context) {
+    recordUsage({ ...context, model, promptTokens: lastUsage.promptTokens, completionTokens: lastUsage.completionTokens, totalTokens: lastUsage.totalTokens, endpoint: 'runChatWithTools' });
+  }
+  return {
+    content: 'I have processed your request using my available tools, but I hit a processing limit before I could provide a final summary. Here is what I found so far.',
+    toolOutputs: lastToolOutputs
+  };
+}
+
+/**
  * Tool definitions for OpenAI function calling.
  */
 function defaultTools() {
@@ -455,6 +661,21 @@ function defaultTools() {
           required: ['type','labels','data']
         }
       }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'finish_assessment',
+        description: 'Formally end the assessment and trigger report generation, via a TWO-STEP protocol. Step 1: call it with confirmed=false (or no arguments) to REQUEST completion — this does NOT end anything; it returns a closure checklist you must verify against the full conversation. Step 2: call it again in the same turn with confirmed=true and concrete closure_evidence ONLY if every stage and every closure condition of your assessment instructions has genuinely been satisfied by the participant\'s own answers. Never confirm while a question you asked is still unanswered or an answer is vague or missing. This is the required, language-independent way to signal completion: do NOT rely on writing words like "complete" or "finished" in your message, and do NOT output the evaluation as raw JSON yourself.',
+        parameters: {
+          type: 'object',
+          properties: {
+            confirmed: { type: 'boolean', description: 'true ONLY on the second call, after verifying the closure checklist against the conversation. false/omitted = review request; the assessment continues.' },
+            closure_evidence: { type: 'string', description: 'Required with confirmed=true: one short line per closure condition of your assessment instructions, naming the participant answer that satisfies it.' }
+          },
+          required: []
+        }
+      }
     }
   ];
 }
@@ -464,14 +685,76 @@ function defaultTools() {
  */
 async function executeTool(name, args, context) {
   switch (name) {
-    case 'web_search':
+    case 'web_search': {
+      // Deterministic comparison-stage gate (set by the conversation service):
+      // the shorTest comparison is a one-shot event. Once the participant has
+      // already seen web-search results, any additional call the model makes
+      // on later turns is the "returned new search results and repeated the
+      // choice question after my final answer" bug (attempt 1242). The spurious
+      // call is suppressed here and turned into guidance, so the reply stays
+      // free of a `components.webSearch` and the follow-up prompt is not
+      // re-appended on top of the closing message.
+      if (context && context.blockWebSearch) {
+        console.log('[GPT] web_search blocked: no search step left for this attempt.');
+        return {
+          blocked: true,
+          message: 'Web search is not available on this turn: the search step(s) your assessment instructions define are already used, or your instructions exclude web search. Do NOT search again. Continue from the results already shown and ask the follow-up question your instructions specify for the current step; if that step is complete, continue with the next step your instructions define.'
+        };
+      }
+      // Per-turn budget: one search per turn, so a single model reply cannot
+      // produce several result blocks for the same step.
+      if (context && typeof context.webSearchRemaining === 'number') {
+        if (context.webSearchRemaining <= 0) {
+          console.log('[GPT] web_search blocked: one search per turn.');
+          return {
+            blocked: true,
+            message: 'Only one web search is allowed per turn and this reply has already used it. Do NOT search again in this reply. Work with the results you already have and ask the follow-up question your instructions specify for this step.'
+          };
+        }
+        context.webSearchRemaining -= 1;
+      }
       return await safeWebSearch(args.query);
+    }
     case 'web_fetch':
       return await safeWebFetch(args.url);
-    case 'generate_image':
+    case 'generate_image': {
+      // Deterministic revision gate (set by the conversation service): once a
+      // visual already exists for this attempt, a NEW image is produced only
+      // when the participant explicitly asked for a revision. Otherwise the
+      // model's spurious image call is suppressed here and turned into
+      // guidance, so no extra visual is shown and a valid final answer can
+      // close the test (this is the fix for "generated another image after the
+      // final question and stayed open").
+      if (context && context.blockImageGeneration) {
+        console.log('[GPT] generate_image blocked: visual already shown and no revision requested.');
+        return {
+          blocked: true,
+          message: 'A visual has already been shown to this participant and their latest message does not ask to change it. Do NOT generate a new image on this turn. Reuse the visual already displayed and continue the assessment: if the participant accepted it, ask your final validation question (or the next question your instructions require); if that question has already been answered, proceed to finish the assessment. If they DID ask for a change but did not say what, ask them to specify what to change; you may regenerate on their next message.'
+        };
+      }
       return await generateImage(args.prompt, args.size || '512x512', context);
+    }
     case 'generate_chart_spec':
       return normalizeChartSpec(args);
+    case 'finish_assessment': {
+      // Control tool with a two-step protocol: a plain call is only a completion
+      // REQUEST that returns a closure checklist for the model to self-audit; the
+      // assessment is registered as finished solely when the model re-calls with
+      // confirmed=true and concrete evidence. The status below is the signal the
+      // conversation service consumes (language-independent completion).
+      const evidence = typeof args.closure_evidence === 'string' ? args.closure_evidence.trim() : '';
+      if (args.confirmed === true && evidence.length >= 40) {
+        return {
+          status: 'assessment_finished_confirmed',
+          closureEvidence: evidence,
+          message: 'Completion recorded. Write a brief closing message in the same language you have been using; the system will now generate the report.'
+        };
+      }
+      return {
+        status: 'completion_review_requested',
+        message: 'Completion NOT recorded yet. Before calling finish_assessment again with confirmed=true and closure_evidence, verify against the full conversation: (1) every stage and closure condition defined in your assessment instructions has been completed; (2) every question you asked has been answered by the participant themselves — a missing, vague or partial answer ("ok", "thanks", "yes" without the required detail) means NOT complete; (3) closure_evidence names the participant answer that satisfies each condition. If anything is pending, do NOT call the tool again this turn: ask your next single focused question instead and wait for the participant.'
+      };
+    }
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -561,9 +844,22 @@ async function safeWebFetch(rawUrl) {
     const text = await res.text();
     const max = 100_000;
     const snippet = text.slice(0, max);
-    const stripped = snippet.replace(/<script[\s\S]*?<\/script>/gi, '')
-      .replace(/<style[\s\S]*?<\/style>/gi, '')
+    // Strip markup AND raw CSS/JS. The naive `<style>...</style>` pass missed
+    // stylesheets whose closing tag fell beyond the slice, so Elementor/WordPress
+    // CSS (`--e-global-color-primary:#181818;...`) leaked into the participant's
+    // web results (tester run: Elisa QA Split Retest, Test B). Comments go first,
+    // an unterminated <script>/<style> drops the tail, then residual CSS blocks
+    // and custom properties are removed as a backstop.
+    const stripped = snippet
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<script\b[\s\S]*$/i, ' ')
+      .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<style\b[\s\S]*$/i, ' ')
+      .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, ' ')
       .replace(/<[^>]+>/g, ' ')
+      .replace(/\{[^{}]*\}/g, ' ')
+      .replace(/--[\w-]+\s*:[^;{}]+;?/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
     const titleMatch = text.match(/<title>([^<]+)<\/title>/i);
@@ -577,19 +873,19 @@ async function safeWebFetch(rawUrl) {
 }
 
 /**
- * Generate image using OpenAI's gpt-image-1, with SVG fallback via chat model.
+ * Generate image using OpenAI's gpt-image-2, with SVG fallback via chat model.
  */
 async function generateImage(prompt, size = '1024x1024', context) {
-  // Normalize size for gpt-image-1 (only 1024x1024, 1024x1536, 1536x1024, auto)
+  // Normalize size for gpt-image-2 (only 1024x1024, 1024x1536, 1536x1024, auto)
   const normalizedSize = (() => {
     const s = String(size || '').trim() || '1024x1024';
     if (['1024x1024', '1024x1536', '1536x1024', 'auto'].includes(s)) return s;
     return '1024x1024';
   })();
 
-  // Try gpt-image-1 via the Images API
+  // Try gpt-image-2 via the Images API
   try {
-    const body = { model: 'gpt-image-1', prompt, size: normalizedSize };
+    const body = { model: 'gpt-image-2', prompt, size: normalizedSize };
     const res = await fetchWithRetries(IMAGES_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${_cfg.apiKey}` },
@@ -603,25 +899,25 @@ async function generateImage(prompt, size = '1024x1024', context) {
       const b64 = first.b64_json || first.b64 || null;
 
       if (url) {
-        console.log(`[GPT Tool] Image generated via gpt-image-1`);
+        console.log(`[GPT Tool] Image generated via gpt-image-2`);
         if (context) {
-          recordUsage({ ...context, model: 'gpt-image-1', promptTokens: 0, completionTokens: 0, totalTokens: 0, endpoint: 'generateImage' });
+          recordUsage({ ...context, model: 'gpt-image-2', promptTokens: 0, completionTokens: 0, totalTokens: 0, endpoint: 'generateImage' });
         }
-        return { url, size: normalizedSize, model: 'gpt-image-1' };
+        return { url, size: normalizedSize, model: 'gpt-image-2' };
       }
       if (b64) {
-        console.log(`[GPT Tool] Image generated via gpt-image-1 (base64)`);
+        console.log(`[GPT Tool] Image generated via gpt-image-2 (base64)`);
         if (context) {
-          recordUsage({ ...context, model: 'gpt-image-1', promptTokens: 0, completionTokens: 0, totalTokens: 0, endpoint: 'generateImage' });
+          recordUsage({ ...context, model: 'gpt-image-2', promptTokens: 0, completionTokens: 0, totalTokens: 0, endpoint: 'generateImage' });
         }
-        return { url: `data:image/png;base64,${b64}`, size: normalizedSize, model: 'gpt-image-1' };
+        return { url: `data:image/png;base64,${b64}`, size: normalizedSize, model: 'gpt-image-2' };
       }
     } else {
       const text = await res.text();
-      console.warn(`[GPT Tool] gpt-image-1 error: ${res.status} ${text}. Falling back to SVG generation.`);
+      console.warn(`[GPT Tool] gpt-image-2 error: ${res.status} ${text}. Falling back to SVG generation.`);
     }
   } catch (err) {
-    console.warn(`[GPT Tool] gpt-image-1 request failed: ${err.message}. Falling back to SVG generation.`);
+    console.warn(`[GPT Tool] gpt-image-2 request failed: ${err.message}. Falling back to SVG generation.`);
   }
 
   // Fallback: generate SVG via the chat model
@@ -667,15 +963,16 @@ Rules:
 - Keep the composition clear and readable
 - Use only standard SVG elements; no external images, fonts, or scripts`;
 
+  const activeModel = _cfg.model || 'gpt-6-luna';
   const body = {
-    model: _cfg.model || 'gpt-4o-mini',
+    model: activeModel,
     messages: [
       { role: 'system', content: systemMsg },
       { role: 'user', content: prompt }
-    ],
-    temperature: 0.7,
-    max_tokens: 2000
+    ]
   };
+  if (isReasoningModel(activeModel)) body.max_completion_tokens = 2000;
+  else { body.temperature = 0.7; body.max_tokens = 2000; }
 
   const res = await fetchWithRetries(OPENAI_URL, {
     method: 'POST',
@@ -687,7 +984,7 @@ Rules:
 
   const payload = await res.json();
   if (payload.usage && context) {
-    recordUsage({ ...context, model: _cfg.model || 'gpt-4o-mini', promptTokens: payload.usage.prompt_tokens || 0, completionTokens: payload.usage.completion_tokens || 0, totalTokens: payload.usage.total_tokens || 0, endpoint: 'generateSVGIllustration' });
+    recordUsage({ ...context, model: _cfg.model || 'gpt-6-luna', promptTokens: payload.usage.prompt_tokens || 0, completionTokens: payload.usage.completion_tokens || 0, totalTokens: payload.usage.total_tokens || 0, endpoint: 'generateSVGIllustration' });
   }
   let svg = payload?.choices?.[0]?.message?.content || '';
   svg = svg.replace(/```svg\n?/gi, '').replace(/```\n?/g, '').trim();
@@ -719,16 +1016,17 @@ async function rerankCandidates({ question, candidates, topK = 5, context }) {
 
     const system = `You are a retrieval re-ranking model. Given a user question and a numbered list of candidate entries, return a JSON array of the indices of the ${topK} most relevant entries, ordered from most to least relevant.\nONLY consider relevance to the question. Do not add any text outside the JSON array. If fewer than ${topK} are relevant, return only the relevant ones.`;
 
+    const activeModel = _cfg.model || 'gpt-6-luna';
     const body = {
-      model: _cfg.model || 'gpt-4o-mini',
+      model: activeModel,
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: `Question: ${question}\n\nCandidates:\n${numbered}` }
       ],
-      temperature: 0,
-      max_tokens: 128,
       response_format: { type: 'json_object' }
     };
+    if (isReasoningModel(activeModel)) body.max_completion_tokens = 128;
+    else { body.temperature = 0; body.max_tokens = 128; }
 
     const res = await fetchWithRetries(OPENAI_URL, {
       method: 'POST',
@@ -788,5 +1086,7 @@ module.exports = {
   evaluateAnswer,
   runChatWithTools,
   rerankCandidates,
-  defaultTools
+  defaultTools,
+  getActiveModel,
+  executeTool
 };

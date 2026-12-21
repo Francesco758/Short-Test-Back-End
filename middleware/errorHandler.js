@@ -1,7 +1,11 @@
 const logger = require('../utils/logger');
+const fs = require('fs');
 
 function errorHandler(err, req, res, _next) {
   const requestId = req?.id || 'unknown';
+  try {
+    fs.appendFileSync('error_dump.log', `[${new Date().toISOString()}] ${requestId} ${req?.method} ${req?.url}\n${err?.stack || err}\n\n`);
+  } catch (e) {}
 
   // Use custom error code if present, otherwise derive from Prisma/JWT errors
   let status = err.status || err.statusCode || 500;

@@ -1,4 +1,5 @@
 const testService = require('../../services/admin/testServiceSimplified');
+const supervisor = require('../../services/testSupervisor');
 
 async function createTest(req, res, next) {
   try {
@@ -75,7 +76,8 @@ async function bulkAssignTests(req, res, next) {
   try {
     const result = await testService.bulkAssignTests({
       testIds: req.body.testIds,
-      companyIds: req.body.companyIds,
+      companyIds: req.body.companyIds || [],
+      assignToPersonal: req.body.assignToPersonal === true || req.body.assignToPersonal === 'true',
       assignedById: req.user.id
     });
     res.status(201).json(result);
@@ -120,6 +122,68 @@ async function deleteCustomTest(req, res, next) {
   }
 }
 
+async function getTestProtocol(req, res, next) {
+  try {
+    const result = await testService.getTestProtocol(parseInt(req.params.id));
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function compileTestProtocol(req, res, next) {
+  try {
+    const result = await testService.compileTestProtocol(parseInt(req.params.id), {
+      approvedBy: req.user && req.user.id,
+      useAI: req.body && req.body.useAI !== false,
+      mode: req.body && req.body.mode === 'direct' ? 'direct' : 'enrich'
+    });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function saveTestProtocol(req, res, next) {
+  try {
+    const result = await testService.saveTestProtocol(parseInt(req.params.id), {
+      plan: req.body && req.body.plan,
+      approvedBy: req.user && req.user.id
+    });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function resetTestProtocol(req, res, next) {
+  try {
+    const result = await testService.resetTestProtocol(parseInt(req.params.id));
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function confirmTestProtocol(req, res, next) {
+  try {
+    const result = await testService.confirmTestProtocol(parseInt(req.params.id), {
+      approvedBy: req.user && req.user.id
+    });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function getSupervisorMetrics(req, res, next) {
+  try {
+    res.json(supervisor.getSupervisorMetrics());
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   createTest,
   getAllTests,
@@ -132,5 +196,11 @@ module.exports = {
   getCustomTest,
   createCustomTest,
   updateCustomTest,
-  deleteCustomTest
+  deleteCustomTest,
+  getTestProtocol,
+  compileTestProtocol,
+  saveTestProtocol,
+  confirmTestProtocol,
+  resetTestProtocol,
+  getSupervisorMetrics
 };

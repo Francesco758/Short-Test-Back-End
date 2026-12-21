@@ -5,7 +5,10 @@ const { sanitizeUserInput } = require('../../services/guardrailService');
 
 async function getUserReports(req, res, next) {
   try {
-    const reports = await reportService.getUserReports(req.user.companyId);
+    const reports = await reportService.getUserReports(req.user.companyId, {
+      userId: req.query.userId || null,
+      limit: req.query.limit || 500
+    });
     res.json(reports);
   } catch (err) { next(err); }
 }

@@ -10,7 +10,8 @@
     "postinstall": "npx prisma generate",
     "db:push": "npx prisma db push",
     "db:seed": "node prisma/seed.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "verify:protocols": "node scripts/compile-all-tests.js"
   },
   "prisma": {
     "seed": "node prisma/seed.js"
@@ -37,7 +38,7 @@
     "pino": "^10.3.1"
   },
   "devDependencies": {
-    "nodemon": "^3.0.2",
+    "nodemon": "^3.1.14",
     "prisma": "^6.19.0"
   },
   "engines": {

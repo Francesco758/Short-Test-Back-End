@@ -10,7 +10,7 @@ async function getOpenAIConfig() {
   });
   const map = Object.fromEntries(settings.map(s => [s.key, s.value]));
   const apiKey = map[OPENAI_API_KEY_KEY] || process.env.OPENAI_API_KEY || '';
-  const model = map[OPENAI_MODEL_KEY] || process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini';
+  const model = map[OPENAI_MODEL_KEY] || process.env.OPENAI_STREAM_MODEL || 'gpt-6-luna';
   return {
     apiKey,
     apiKeyPreview: apiKey ? `${apiKey.slice(0, 6)}…${apiKey.slice(-4)}` : '',
@@ -28,10 +28,18 @@ async function updateOpenAIConfig({ apiKey, model }) {
     }));
   }
   if (model && typeof model === 'string') {
+    const trimmed = model.trim();
+    // Basic sanity check: OpenAI model IDs only use alphanumerics, dots, dashes, underscores and colons.
+    // Prevents saving values with stray whitespace etc. that would silently break every chat call.
+    if (!/^[A-Za-z0-9._:-]+$/.test(trimmed)) {
+      const err = new Error('Invalid model name: use an exact model ID such as gpt-6-luna (letters, digits, dot, dash, underscore, colon only)');
+      err.status = 400;
+      throw err;
+    }
     ops.push(prisma.systemSetting.upsert({
       where: { key: OPENAI_MODEL_KEY },
-      update: { value: model },
-      create: { key: OPENAI_MODEL_KEY, value: model }
+      update: { value: trimmed },
+      create: { key: OPENAI_MODEL_KEY, value: trimmed }
     }));
   }
   await prisma.$transaction(ops);

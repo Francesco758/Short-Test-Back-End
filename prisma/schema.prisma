@@ -8,34 +8,36 @@ datasource db {
 }
 
 model User {
-  id                     Int           @id @default(autoincrement())
+  id                     Int              @id @default(autoincrement())
   email                  String?
   password               String?
   role                   Role
   name                   String?
-  isGuest                Boolean       @default(false)
+  isGuest                Boolean          @default(false)
   companyId              Int?
-  createdByAdmin         Boolean       @default(false)
+  createdByAdmin         Boolean          @default(false)
   createdById            Int?
-  createdAt              DateTime      @default(now())
-  updatedAt              DateTime      @updatedAt
+  createdAt              DateTime         @default(now())
+  updatedAt              DateTime         @updatedAt
   lastLoginAt            DateTime?
   deletedAt              DateTime?
   function               String?
   seniorityBand          String?
   dateOfBirth            DateTime?
   companyTestAssignments CompanyTest[]
-  tests                  Test[]        @relation("UserTests")
-  company                Company?      @relation(fields: [companyId], references: [id])
-  createdBy              User?         @relation("UserCreatesUsers", fields: [createdById], references: [id])
-  createdUsers           User[]        @relation("UserCreatesUsers")
+  tests                  Test[]           @relation("UserTests")
+  company                Company?         @relation(fields: [companyId], references: [id])
+  createdBy              User?            @relation("UserCreatesUsers", fields: [createdById], references: [id])
+  createdUsers           User[]           @relation("UserCreatesUsers")
   assignedTests          UserTest[]
+  personalProfile        PersonalProfile?
+  personalTestsAssigned  PersonalTest[]   @relation("PersonalTestAssignedBy")
 
-  aiUsageRecords   AiUsage[]
-  aiConversations  AiConversation[]
-  teamProblems     TeamProblem[]
-  teamSolutions    TeamSolution[]
-  solutionLikes    SolutionLike[]
+  aiUsageRecords  AiUsage[]
+  aiConversations AiConversation[]
+  teamProblems    TeamProblem[]
+  teamSolutions   TeamSolution[]
+  solutionLikes   SolutionLike[]
 
   @@index([companyId])
   @@index([email])
@@ -45,47 +47,141 @@ model User {
   @@index([name, companyId, isGuest])
 }
 
+/**
+ * Permanent individual profile: a person without an organization. Kept in its
+ * own table (not a fake Company) so company-scoped data and reporting stay
+ * clean. A user is either company-scoped or personal-scoped, never both.
+ */
+model PersonalProfile {
+  id               Int               @id @default(autoincrement())
+  userId           Int               @unique
+  displayName      String?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+  user             User              @relation(fields: [userId], references: [id])
+  userTests        UserTest[]
+  teamProblems     TeamProblem[]
+  teamSolutions    TeamSolution[]
+  reportEmbeddings ReportEmbedding[]
+
+  @@index([userId])
+}
+
+/**
+ * Tests an admin has opened to ALL personal profiles at once. This is the
+ * individual equivalent of CompanyTest, kept separate so personal assignment
+ * never depends on a company row.
+ */
+model PersonalTest {
+  id           Int      @id @default(autoincrement())
+  testId       Int      @unique
+  assignedAt   DateTime @default(now())
+  assignedById Int
+  assignedBy   User     @relation("PersonalTestAssignedBy", fields: [assignedById], references: [id])
+  test         Test     @relation(fields: [testId], references: [id])
+
+  @@index([testId])
+}
+
 model Company {
-  id               Int           @id @default(autoincrement())
-  name             String        @unique
+  id               Int               @id @default(autoincrement())
+  name             String            @unique
   description      String?
-  organizationType OrganizationType @default(COMPANY)
+  organizationType OrganizationType  @default(COMPANY)
   organizationSize String?
   country          String?
-  isActive         Boolean       @default(true)
-  guestMode        Boolean       @default(false)
-  createdAt        DateTime      @default(now())
-  updatedAt        DateTime      @updatedAt
+  isActive         Boolean           @default(true)
+  guestMode        Boolean           @default(false)
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
   deletedAt        DateTime?
   assignedTests    CompanyTest[]
-  tests            Test[]        @relation("CompanyTests")
+  tests            Test[]            @relation("CompanyTests")
   users            User[]
   userTests        UserTest[]
   aiUsageRecords   AiUsage[]
   teamProblems     TeamProblem[]
   teamSolutions    TeamSolution[]
-  reportEmbeddings   ReportEmbedding[]
-  aiConversations    AiConversation[]
+  reportEmbeddings ReportEmbedding[]
+  aiConversations  AiConversation[]
+  subscription     Subscription?
+  invoices         Invoice[]
+}
+
+/**
+ * Existing billing tables (present in the live database). They are included in
+ * the Prisma schema so `db push` never treats them as drift and drops them;
+ * no fields are changed by the Personal feature.
+ */
+model Invoice {
+  id               Int           @id @default(autoincrement())
+  companyId        Int
+  subscriptionId   Int?
+  stripeInvoiceId  String?       @unique
+  amountCents      Int
+  currency         String        @default("eur")
+  status           String        @default("open")
+  description      String?
+  hostedInvoiceUrl String?
+  invoicePdf       String?
+  periodStart      DateTime?
+  periodEnd        DateTime?
+  createdAt        DateTime      @default(now())
+  company          Company       @relation(fields: [companyId], references: [id])
+  subscription     Subscription? @relation(fields: [subscriptionId], references: [id])
+
+  @@index([companyId])
+  @@index([createdAt])
+  @@index([status])
+  @@index([stripeInvoiceId])
+  @@index([subscriptionId])
+}
+
+model Subscription {
+  id                   Int                @id @default(autoincrement())
+  companyId            Int                @unique
+  stripeCustomerId     String?            @unique
+  stripeSubscriptionId String?            @unique
+  stripePriceId        String?
+  plan                 PlanTier           @default(FREE)
+  status               SubscriptionStatus @default(ACTIVE)
+  trialEndsAt          DateTime?
+  currentPeriodStart   DateTime?
+  currentPeriodEnd     DateTime?
+  cancelAt             DateTime?
+  testsUsedThisMonth   Int                @default(0)
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime
+  totalAiQueriesUsed   Int                @default(0)
+  totalTestsUsed       Int                @default(0)
+  invoices             Invoice[]
+  company              Company            @relation(fields: [companyId], references: [id])
+
+  @@index([companyId])
+  @@index([status])
+  @@index([stripeCustomerId])
+  @@index([stripeSubscriptionId])
 }
 
 model Test {
-  id                 Int           @id @default(autoincrement())
-  title              String
-  description        String?
-  systemPrompt       String        @db.Text
-  settings           Json?
-  status             TestStatus    @default(DRAFT)
-  isCustom           Boolean       @default(false)
-  createdById        Int
-  companyId          Int?
-  createdAt          DateTime      @default(now())
-  updatedAt          DateTime      @updatedAt
-  deletedAt          DateTime?
-  companyAssignments CompanyTest[]
-  company            Company?      @relation("CompanyTests", fields: [companyId], references: [id])
-  createdBy          User          @relation("UserTests", fields: [createdById], references: [id])
-  testAttempts       TestAttempt[] @relation("TestAttempts")
-  userAssignments    UserTest[]
+  id                  Int            @id @default(autoincrement())
+  title               String
+  description         String?
+  systemPrompt        String         @db.Text
+  settings            Json?
+  status              TestStatus     @default(DRAFT)
+  isCustom            Boolean        @default(false)
+  createdById         Int
+  companyId           Int?
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
+  deletedAt           DateTime?
+  companyAssignments  CompanyTest[]
+  personalAssignments PersonalTest[]
+  company             Company?       @relation("CompanyTests", fields: [companyId], references: [id])
+  createdBy           User           @relation("UserTests", fields: [createdById], references: [id])
+  testAttempts        TestAttempt[]  @relation("TestAttempts")
+  userAssignments     UserTest[]
 
   @@index([createdById])
   @@index([companyId])
@@ -110,30 +206,33 @@ model CompanyTest {
 }
 
 model UserTest {
-  id          Int            @id @default(autoincrement())
-  userId      Int
-  testId      Int
-  companyId   Int
-  status      UserTestStatus @default(ASSIGNED)
-  assignedAt  DateTime       @default(now())
-  deadline    DateTime?
-  startedAt   DateTime?
-  completedAt DateTime?
-  brief       String?        @db.Text
+  id                Int              @id @default(autoincrement())
+  userId            Int
+  testId            Int
+  companyId         Int?
+  personalProfileId Int?
+  status            UserTestStatus   @default(ASSIGNED)
+  assignedAt        DateTime         @default(now())
+  deadline          DateTime?
+  startedAt         DateTime?
+  completedAt       DateTime?
+  brief             String?          @db.Text
   // Who created this assignment: 'manager' (assigned from the manager/admin
   // dashboard) or 'self' (started by the user from the dashboard). Null = legacy
   // row created before this field existed (treated as manager-assigned).
-  source      String?
-  totalTime   Int?
-  report      Report?
-  attempts    TestAttempt[]
-  company     Company        @relation(fields: [companyId], references: [id])
-  test        Test           @relation(fields: [testId], references: [id])
-  user        User           @relation(fields: [userId], references: [id])
+  source            String?
+  totalTime         Int?
+  report            Report?
+  attempts          TestAttempt[]
+  company           Company?         @relation(fields: [companyId], references: [id])
+  personalProfile   PersonalProfile? @relation(fields: [personalProfileId], references: [id])
+  test              Test             @relation(fields: [testId], references: [id])
+  user              User             @relation(fields: [userId], references: [id])
 
   @@index([userId])
   @@index([testId])
   @@index([companyId])
+  @@index([personalProfileId])
   @@index([status])
   @@index([userId, status])
   @@index([companyId, assignedAt])
@@ -231,18 +330,18 @@ model AiUsage {
 }
 
 model AiConversation {
-  id            Int                   @id @default(autoincrement())
-  userId        Int?
-  companyId     Int?
-  scope         String                @default("company") // "company" | "admin"
-  title         String                @default("AI Conversation")
-  createdAt     DateTime              @default(now())
-  updatedAt     DateTime              @updatedAt
-  deletedAt     DateTime?
+  id        Int       @id @default(autoincrement())
+  userId    Int?
+  companyId Int?
+  scope     String    @default("company") // "company" | "admin"
+  title     String    @default("AI Conversation")
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
 
-  user          User?                 @relation(fields: [userId], references: [id])
-  company       Company?              @relation(fields: [companyId], references: [id])
-  messages      AiConversationMessage[]
+  user     User?                   @relation(fields: [userId], references: [id])
+  company  Company?                @relation(fields: [companyId], references: [id])
+  messages AiConversationMessage[]
 
   @@index([userId])
   @@index([companyId])
@@ -251,97 +350,109 @@ model AiConversation {
 }
 
 model AiConversationMessage {
-  id             Int            @id @default(autoincrement())
+  id             Int      @id @default(autoincrement())
   conversationId Int
-  role           String         // "user" | "assistant"
-  content        String         @db.Text
+  role           String // "user" | "assistant"
+  content        String   @db.Text
   source         String?
   chartSpec      Json?
   imageUrl       String?
   imageSize      String?
   metadata       Json?
-  createdAt      DateTime       @default(now())
+  createdAt      DateTime @default(now())
 
-  conversation   AiConversation @relation(fields: [conversationId], references: [id])
+  conversation AiConversation @relation(fields: [conversationId], references: [id])
 
   @@index([conversationId])
   @@index([conversationId, createdAt])
 }
-model TeamProblem {
-  id            Int           @id @default(autoincrement())
-  companyId     Int
-  key           String
-  topic         String
-  description   String        @db.Text
-  frequency     Int           @default(0)
-  source        String        @default("evaluation")
-  createdById   Int
-  createdAt     DateTime      @default(now())
-  updatedAt     DateTime      @updatedAt
-  clusterId     String?
-  clusterLabel  String?
 
-  company       Company       @relation(fields: [companyId], references: [id])
-  createdBy     User          @relation(fields: [createdById], references: [id])
-  solutions     TeamSolution[]
+model TeamProblem {
+  id                Int      @id @default(autoincrement())
+  companyId         Int?
+  personalProfileId Int?
+  key               String
+  topic             String
+  description       String   @db.Text
+  frequency         Int      @default(0)
+  source            String   @default("evaluation")
+  createdById       Int
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  clusterId         String?
+  clusterLabel      String?
+
+  company         Company?         @relation(fields: [companyId], references: [id])
+  personalProfile PersonalProfile? @relation(fields: [personalProfileId], references: [id])
+  createdBy       User             @relation(fields: [createdById], references: [id])
+  solutions       TeamSolution[]
 
   @@unique([companyId, key])
+  @@unique([personalProfileId, key])
   @@index([companyId])
+  @@index([personalProfileId])
   @@index([frequency])
   @@index([clusterId])
 }
 
 model TeamSolution {
-  id            Int           @id @default(autoincrement())
-  companyId     Int
-  problemId     Int?
-  key           String
-  topic         String
-  description   String        @db.Text
-  source        String        @default("evaluation")
-  createdById   Int
-  createdAt     DateTime      @default(now())
-  updatedAt     DateTime      @updatedAt
-  clusterId     String?
-  clusterLabel  String?
+  id                Int      @id @default(autoincrement())
+  companyId         Int?
+  personalProfileId Int?
+  problemId         Int?
+  key               String
+  topic             String
+  description       String   @db.Text
+  source            String   @default("evaluation")
+  createdById       Int
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  clusterId         String?
+  clusterLabel      String?
 
-  company       Company       @relation(fields: [companyId], references: [id])
-  problem       TeamProblem?  @relation(fields: [problemId], references: [id])
-  createdBy     User          @relation(fields: [createdById], references: [id])
-  likes         SolutionLike[]
+  company         Company?         @relation(fields: [companyId], references: [id])
+  personalProfile PersonalProfile? @relation(fields: [personalProfileId], references: [id])
+  problem         TeamProblem?     @relation(fields: [problemId], references: [id])
+  createdBy       User             @relation(fields: [createdById], references: [id])
+  likes           SolutionLike[]
 
   @@unique([companyId, key])
+  @@unique([personalProfileId, key])
   @@index([companyId])
+  @@index([personalProfileId])
   @@index([createdAt])
   @@index([clusterId])
 }
 
 model ReportEmbedding {
-  id         Int      @id @default(autoincrement())
-  companyId  Int?
-  reportId   Int
-  type       String
-  key        String
-  topic      String
-  summary    String   @db.Text
-  embedding  String   @db.Text
-  createdAt  DateTime @default(now())
+  id                Int      @id @default(autoincrement())
+  companyId         Int?
+  personalProfileId Int?
+  reportId          Int
+  type              String
+  key               String
+  topic             String
+  summary           String   @db.Text
+  embedding         String   @db.Text
+  createdAt         DateTime @default(now())
 
-  company    Company? @relation(fields: [companyId], references: [id])
+  company         Company?         @relation(fields: [companyId], references: [id])
+  personalProfile PersonalProfile? @relation(fields: [personalProfileId], references: [id])
 
   @@unique([reportId, type])
   @@index([companyId])
+  @@index([personalProfileId])
   @@index([companyId, type])
 }
 
 model SolutionLike {
-  id            Int           @id @default(autoincrement())
-  solutionId    Int
-  userId        Int
-  createdAt     DateTime      @default(now())
+  id         Int      @id @default(autoincrement())
+  solutionId Int
+  userId     Int
+  createdAt  DateTime @default(now())
 
-  solution      TeamSolution  @relation(fields: [solutionId], references: [id], onDelete: Cascade)
-  user          User          @relation(fields: [userId], references: [id])
+  solution TeamSolution @relation(fields: [solutionId], references: [id], onDelete: Cascade)
+  user     User         @relation(fields: [userId], references: [id])
 
   @@unique([solutionId, userId])
   @@index([solutionId])
@@ -352,6 +463,21 @@ enum OrganizationType {
   TEAM
   UNIVERSITY
   CLASSROOM
+  PERSONAL
+}
+
+enum PlanTier {
+  FREE
+  TEAM
+  ENTERPRISE
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  PAST_DUE
+  CANCELED
+  TRIALING
+  INCOMPLETE
 }
 
 enum Role {

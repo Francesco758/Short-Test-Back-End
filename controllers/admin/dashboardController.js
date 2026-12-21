@@ -284,6 +284,18 @@ async function assignClusters(req, res, next) {
   }
 }
 
+// Rebuild the universal semantic cluster registry (all companies).
+// Read-only against reports; persists mapping into SystemSetting (no migration).
+async function recluster(req, res, next) {
+  try {
+    const clusterRegistry = require('../../services/clusterRegistry');
+    const result = await clusterRegistry.recomputeRegistry();
+    res.json({ message: 'Semantic cluster registry rebuilt', ...result });
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function getAiConversations(req, res, next) {
   try {
     const list = await conversationStore.listConversations({
@@ -330,6 +342,7 @@ module.exports = {
   querySystemDataStream,
   getProblemSolutionOverview,
   assignClusters,
+  recluster,
   getAiConversations,
   getAiConversation,
   deleteAiConversation

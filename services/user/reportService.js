@@ -1,14 +1,35 @@
 const { prisma } = require('../../utils/prismaClient');
+const { streamChatCompletion } = require('../gptService');
+const { detectLanguage } = require('../../utils/language');
 
-async function getGptApiKey() {
-  if (process.env.OPENAI_API_KEY) return process.env.OPENAI_API_KEY;
-  try {
-    const setting = await prisma.systemSetting.findUnique({ where: { key: 'openai_api_key' } });
-    return setting?.value || null;
-  } catch { return null; }
+// In-memory, per-process cache for the expensive LLM-generated globalSummary.
+// Key = user/company identity + latest report id + count + score + language, so
+// it naturally invalidates the moment a new report lands (latestReportId or
+// overallScore changes) while repeated dashboard visits within a session hit
+// the cache. Two secondary protections:
+//   - TTL 15 min guards against stale values in a long-lived process.
+//   - LRU cap 500 entries guards against unbounded growth.
+const _globalSummaryCache = new Map();
+const GS_CACHE_TTL_MS = 15 * 60 * 1000;
+const GS_CACHE_MAX = 500;
+function _gsCacheGet(key) {
+  const e = _globalSummaryCache.get(key);
+  if (!e) return undefined;
+  if (Date.now() - e.ts > GS_CACHE_TTL_MS) { _globalSummaryCache.delete(key); return undefined; }
+  // Refresh recency for LRU ordering (Map preserves insertion order).
+  _globalSummaryCache.delete(key);
+  _globalSummaryCache.set(key, e);
+  return e.value;
+}
+function _gsCacheSet(key, value) {
+  if (_globalSummaryCache.size >= GS_CACHE_MAX) {
+    const oldestKey = _globalSummaryCache.keys().next().value;
+    _globalSummaryCache.delete(oldestKey);
+  }
+  _globalSummaryCache.set(key, { value, ts: Date.now() });
 }
 
-async function generateGlobalSummary(allReports, context = 'user') {
+async function generateGlobalSummary(allReports, context = 'user', authoritativeCkpi = null, language = 'en') {
   if (!allReports || allReports.length === 0) return null;
 
   // Only consider reports with a meaningful summary
@@ -19,10 +40,19 @@ async function generateGlobalSummary(allReports, context = 'user') {
   }
 
   if (meaningful.length === 1) {
-    return meaningful[0].summary;
+    // Do not echo the raw LLM paragraph as the "global" insight for a single
+    // report: the paragraph is free-form and may quote a percentage that does
+    // not match the canonical overallScore. Return null so the FE falls back to
+    // the deterministic template summary (which literally embeds overallScore).
+    return null;
   }
 
-  const totalScore = Math.round(meaningful.reduce((s, r) => s + (r.kpis?.final || 0), 0) / meaningful.length);
+  // Canonical CKPI: prefer the value passed in by the caller (single source of
+  // truth shared with the dashboard donut and the summary text). Fall back to
+  // the same formula when no override is provided.
+  const totalScore = Number.isFinite(authoritativeCkpi)
+    ? Math.round(authoritativeCkpi)
+    : Math.round(meaningful.reduce((s, r) => s + (r.kpis?.final || 0), 0) / meaningful.length);
   const sorted = [...meaningful].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   const latestScore = sorted[0]?.kpis?.final || 0;
   const trend = sorted.length >= 2
@@ -34,11 +64,17 @@ async function generateGlobalSummary(allReports, context = 'user') {
   ).join('\n');
 
   const isManager = context === 'manager';
+  const langCode = String(language || 'en').toLowerCase();
+  const languageDirective = `HARD LANGUAGE CONSTRAINT: Write the entire insight ONLY in the language identified by ISO 639-1 code \`${langCode}\` (en=English, it=Italian, fr=French, es=Spanish, de=German). Do NOT switch languages, do NOT translate to English, do NOT mix sentences. Every word of your response, including any percentages or component names, must be in \`${langCode}\`. This keeps the aggregate summary consistent with the participant's test language so the Change KPI box never mixes Italian and English copy.`;
   const prompt = `You are a professional assessment synthesizer. Based on a user's ${allReports.length} completed change-management assessments, write a cohesive 3-4 sentence "global insight" that:
 - Summarizes the overall CKPI performance (average: ${totalScore}%, trend: ${trend})
 - Highlights the strongest and weakest areas based on the data
 - Provides a meaningful forward-looking observation
 - Is written in a professional, encouraging tone
+
+${languageDirective}
+
+HARD NUMERIC CONSTRAINT: The subject's overall CKPI is EXACTLY ${totalScore}%. This is the single authoritative value shown to the user in their dashboard donut and template summary. If you mention any overall CKPI/percentage in the insight, it MUST equal ${totalScore}%. Do NOT invent, average, or round to any other overall number; individual component numbers may be quoted only if they come directly from the individual test summaries below.
 
 ${isManager
   ? 'IMPORTANT: Write in third person. Refer to the subject as "the user" or "the participant" — never use "you" or "your". This text will be read by a manager reviewing the user\'s results.'
@@ -49,27 +85,25 @@ ${summaries}
 
 Write only the insight paragraph, no labels or prefixes.`;
 
-  const apiKey = await getGptApiKey();
-  if (!apiKey) return sorted[0].summary;
+  // Use the shared, reasoning-safe gptService path so this respects the
+  // system-wide model (gpt-6-luna) and its API constraints automatically
+  // (temperature omitted and max_completion_tokens handled inside gptService).
+  const messages = [
+    { role: 'system', content: 'You synthesize multiple assessment results into concise professional insights. Return only the insight text, no JSON.' },
+    { role: 'user', content: prompt }
+  ];
 
+  let text = '';
   try {
-    const res = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({
-        model: 'gpt-4o-mini',
-        messages: [
-          { role: 'system', content: 'You synthesize multiple assessment results into concise professional insights. Return only the insight text, no JSON.' },
-          { role: 'user', content: prompt }
-        ],
-        temperature: 0.5,
-        max_tokens: 400
-      })
+    // Await the promise directly (no onError): streamChatCompletion rejects on
+    // failure, which this catch turns into the fallback; success resolves after
+    // onChunk has accumulated the full text.
+    await streamChatCompletion({
+      messages,
+      temperature: 0.5,
+      onChunk: (c) => { text += c; }
     });
-    if (!res.ok) return sorted[0].summary;
-    const payload = await res.json();
-    const text = payload.choices?.[0]?.message?.content?.trim();
-    return text || sorted[0].summary;
+    return text.trim() || sorted[0].summary;
   } catch (err) {
     console.error('Failed to generate global summary:', err);
     return sorted[0].summary;
@@ -80,6 +114,10 @@ const TRANSLATIONS = {
   en: {
     simplification: 'Simplification',
     originality: 'Originality',
+    // UI convention: the user-facing label for the `originality` KPI is
+    // "Creativity". Keep both keys so backend data can still be keyed by
+    // `originality` while the dashboard shows the localized creativity label.
+    creativity: 'Creativity',
     feasibility: 'Feasibility',
     criticalThinking: 'Critical Thinking',
     proactivity: 'Proactivity',
@@ -92,6 +130,7 @@ const TRANSLATIONS = {
   it: {
     simplification: 'Semplificazione',
     originality: 'Originalità',
+    creativity: 'Creatività',
     feasibility: 'Fattibilità',
     criticalThinking: 'Pensiero Critico',
     proactivity: 'Proattività',
@@ -104,6 +143,7 @@ const TRANSLATIONS = {
   fr: {
     simplification: 'Simplification',
     originality: 'Originalité',
+    creativity: 'Créativité',
     feasibility: 'Faisabilité',
     criticalThinking: 'Esprit Critique',
     proactivity: 'Proactivité',
@@ -116,6 +156,7 @@ const TRANSLATIONS = {
   es: {
     simplification: 'Simplificación',
     originality: 'Originalidad',
+    creativity: 'Creatividad',
     feasibility: 'Factibilidad',
     criticalThinking: 'Pensamiento Crítico',
     proactivity: 'Proactividad',
@@ -128,6 +169,7 @@ const TRANSLATIONS = {
   de: {
     simplification: 'Vereinfachung',
     originality: 'Originalität',
+    creativity: 'Kreativität',
     feasibility: 'Machbarkeit',
     criticalThinking: 'Kritisches Denken',
     proactivity: 'Proaktivität',
@@ -153,7 +195,7 @@ async function getUserCKPIMetrics(userId) {
       userTest: {
         include: {
           test: {
-            select: { settings: true }
+            select: { settings: true, systemPrompt: true }
           }
         }
       }
@@ -234,15 +276,32 @@ async function getUserCKPIMetrics(userId) {
 
   const trend = lastAvg > 0 ? Math.round(((currentAvg - lastAvg) / lastAvg) * 100) : 0;
 
-  // Generate summary based on averages across meaningful reports
+  // Generate summary based on averages across meaningful reports.
+  // CANONICAL OVERALL CKPI: single, authoritative number used by the FE donut,
+  // the template summary text, and the LLM globalSummary. Formula: rounded mean
+  // of per-report kpis.final across meaningful reports. Chosen to match the
+  // dashboard donut's existing computation so text and displayed value never
+  // disagree.
   const overallScore = Math.round(
-    Object.values(userComps).reduce((a, b) => a + b, 0) / 6
+    meaningful.reduce((s, r) => s + (r.kpis?.final || 0), 0) / meaningful.length
   );
 
-  // Determine language from the most recent test (or default to 'en')
+  // Determine participant language. Priority:
+  //   1. Explicit Test settings.language (if the admin ever exposes it in the
+  //      test editor; today the field exists in JSON but is not written)
+  //   2. Detected from the test's systemPrompt (the language the test was
+  //      authored in — the strongest stable signal)
+  //   3. Detected from the latest report's summary
+  //   4. Default 'en'
+  // The chosen language drives BOTH the deterministic template summary AND the
+  // LLM-generated globalSummary so the Change KPI box on the participant
+  // dashboard never mixes Italian and English copy.
   const latestReport = meaningful[0];
-  const settings = latestReport?.userTest?.test?.settings;
-  const language = (settings?.language || 'en').toLowerCase();
+  const testRow = latestReport?.userTest?.test;
+  const declaredLanguage = String(testRow?.settings?.language || '').toLowerCase();
+  const detectedFromPrompt = detectLanguage(testRow?.systemPrompt || '');
+  const detectedFromSummary = detectLanguage(latestReport?.summary || '');
+  const language = declaredLanguage || detectedFromPrompt || detectedFromSummary || 'en';
   const t = TRANSLATIONS[language] || TRANSLATIONS['en'];
 
   // Helper to format component names
@@ -292,10 +351,35 @@ async function getUserCKPIMetrics(userId) {
   const strengths = aggregateList(recentReports, 'strengths');
   const improvements = aggregateList(recentReports, 'improvements');
 
-  const globalSummary = await generateGlobalSummary(meaningful, 'user');
+  // Cache the expensive LLM call for repeated dashboard visits within the same
+  // session. Invalidates automatically when the underlying reports change.
+  const cacheKey = `user:${userId}:${latestReport?.id ?? 0}:${meaningful.length}:${language}:${overallScore}`;
+  let globalSummary;
+  const cached = _gsCacheGet(cacheKey);
+  if (cached !== undefined) {
+    globalSummary = cached;
+  } else {
+    globalSummary = await generateGlobalSummary(meaningful, 'user', overallScore, language);
+    _gsCacheSet(cacheKey, globalSummary);
+  }
 
   return {
     averages: userComps,
+    overallScore,
+    // Localized component labels so the dashboard metric-bar captions match
+    // the SAME language as the summary paragraph. `creativity` follows the
+    // UI convention that the user-facing label for the `originality` KPI is
+    // "Creativity" in English (Creatività / Créativité / Creatividad /
+    // Kreativität elsewhere).
+    labels: {
+      criticalThinking: t.criticalThinking,
+      creativity: t.creativity || t.originality,
+      feasibility: t.feasibility,
+      proactivity: t.proactivity,
+      simplification: t.simplification,
+      impact: t.impact
+    },
+    language,
     componentTrends,
     totalReports: meaningful.length,
     trend,

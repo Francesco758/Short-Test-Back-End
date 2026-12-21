@@ -23,6 +23,44 @@ async function register(payload) {
     throw err;
   }
 
+  // Personal (individual) registration: no company, a 1:1 PersonalProfile row,
+  // and a normal email/password login. Never creates a Company or a company
+  // assignment; personal tests are assigned through the Personal pool.
+  const isPersonalRegistration = String(organizationType || '').toUpperCase() === 'PERSONAL';
+  if (isPersonalRegistration) {
+    if (!name || !String(name).trim()) {
+      const err = new Error('Name is required');
+      err.status = 400;
+      throw err;
+    }
+    const hashedPassword = await bcrypt.hash(password, 10);
+    const personalUser = await prisma.user.create({
+      data: {
+        email: normalizedEmail,
+        password: hashedPassword,
+        role: 'USER',
+        name: String(name).trim(),
+        companyId: null,
+        createdByAdmin: false
+      },
+      include: { company: true }
+    });
+    const profile = await prisma.personalProfile.create({
+      data: { userId: personalUser.id, displayName: personalUser.name }
+    });
+    const token = jwt.sign(
+      { id: personalUser.id, email: personalUser.email, role: 'USER', companyId: null, personal: true },
+      SECRET,
+      { expiresIn: TOKEN_EXPIRES }
+    );
+    const { password: _pw, ...safeUser } = personalUser;
+    return {
+      token,
+      user: { ...safeUser, personal: true, personalProfile: profile },
+      message: 'Personal profile created successfully'
+    };
+  }
+
   let companyId = null;
   let companyData = null;
 
@@ -148,7 +186,7 @@ async function login(payload) {
 
   const user = await prisma.user.findFirst({ 
     where: { email: normalizedEmail }, 
-    include: { company: true } 
+    include: { company: true, personalProfile: true } 
   });
   
   if (!user || user.deletedAt) {
@@ -159,14 +197,12 @@ async function login(payload) {
 
   let isPasswordValid = false;
 
-  // ✅ ONLY FOR USER ROLE: Compare plain text passwords
-  if (user.role === 'USER') {
-    console.log('👤 USER role - plain text password comparison');
-    isPasswordValid = (password === user.password);
-  } else {
-    // ✅ For SUPER_ADMIN and COMPANY_ADMIN: Keep existing bcrypt logic
-    console.log('👑 ADMIN role - bcrypt comparison');
+  // Self-registered accounts (including Personal profiles) use bcrypt hashes
+  // ($2a/$2b/$2y). Legacy company-created users stored plaintext passwords.
+  if (user.password && /^\$2[aby]\$/.test(user.password)) {
     isPasswordValid = await bcrypt.compare(password, user.password);
+  } else {
+    isPasswordValid = (password === user.password);
   }
 
   if (!isPasswordValid) {
@@ -185,24 +221,25 @@ async function login(payload) {
     id: user.id,
     email: user.email,
     role: user.role,
-    companyId: user.companyId
+    companyId: user.companyId,
+    personal: !!user.personalProfile
   };
 
   const token = jwt.sign(tokenPayload, SECRET, { expiresIn: TOKEN_EXPIRES });
 
   const { password: _, ...safeUser } = user;
-  return { token, user: safeUser, message: 'Login successful' };
+  return { token, user: { ...safeUser, personal: !!user.personalProfile }, message: 'Login successful' };
 }
 
 async function getMe(tokenPayload) {
   if (!tokenPayload || !tokenPayload.id) return null;
   const user = await prisma.user.findUnique({ 
     where: { id: tokenPayload.id }, 
-    include: { company: true } 
+    include: { company: true, personalProfile: true } 
   });
   if (!user) return null;
   const { password: _, ...safeUser } = user;
-  return safeUser;
+  return { ...safeUser, personal: !!user.personalProfile };
 }
 
 async function changePassword(userId, payload) {
@@ -335,10 +372,58 @@ async function guestLogin(payload) {
   return { token, user: safeUser, message: 'Guest login successful' };
 }
 
+/**
+ * Legacy personal login for profiles created by the earlier experimental
+ * feature (no password). New Personal users register with email/password and
+ * use the normal login. This endpoint remains only so existing personal test
+ * data stays reachable; it never creates new accounts.
+ */
+async function personalLogin(payload) {
+  const { name } = payload || {};
+
+  if (!name || !String(name).trim()) {
+    const err = new Error('Name is required');
+    err.status = 400;
+    throw err;
+  }
+
+  const normalizedName = String(name).trim().replace(/\s+/g, ' ').toLowerCase();
+  const profile = await prisma.personalProfile.findFirst({
+    where: {
+      displayName: { equals: normalizedName, mode: 'insensitive' },
+      user: { deletedAt: null, password: null }
+    },
+    include: { user: { include: { company: true, personalProfile: true } } }
+  });
+
+  if (!profile) {
+    const err = new Error('Personal profile not found. Please register.');
+    err.status = 404;
+    throw err;
+  }
+
+  const user = profile.user;
+  await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
+
+  const tokenPayload = {
+    id: user.id,
+    email: user.email,
+    role: user.role,
+    companyId: null,
+    isGuest: false,
+    personal: true
+  };
+  const token = jwt.sign(tokenPayload, SECRET, { expiresIn: TOKEN_EXPIRES });
+
+  const { password: _pw, ...safeUser } = user;
+  return { token, user: { ...safeUser, personal: true }, message: 'Personal login successful' };
+}
+
 module.exports = { 
   register, 
   login, 
   getMe, 
   changePassword,
-  guestLogin
+  guestLogin,
+  personalLogin
 };

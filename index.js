@@ -1,4 +1,6 @@
-require('dotenv').config();
+// Load .env with override in local/dev so a stale OS-level OPENAI_* variable
+// cannot shadow the project's .env values. On Vercel, platform env vars must win.
+require('dotenv').config({ override: process.env.VERCEL !== '1' });
 const express = require('express');
 const cors = require('cors');
 const morgan = require('morgan');
@@ -65,7 +67,7 @@ app.use(cors({
   origin: process.env.CORS_ORIGIN || '*',
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With']
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Impersonated-Company']
 }));
 
 app.use(express.json({ limit: '10mb' }));

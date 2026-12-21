@@ -7,7 +7,7 @@ async function createCompany(data) {
 async function getAllCompanies({ page, limit, search }) {
   const skip = (page - 1) * limit;
   const where = search ? { name: { contains: search, mode: 'insensitive' } } : {};
-  
+
   const [companies, total] = await Promise.all([
     prisma.company.findMany({
       where,

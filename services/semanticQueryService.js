@@ -1,13 +1,29 @@
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
-let _parseCfg = { apiKey: process.env.OPENAI_API_KEY || '', model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini', loadedAt: 0 };
+let _parseCfg = { apiKey: process.env.OPENAI_API_KEY || '', model: process.env.OPENAI_STREAM_MODEL || 'gpt-6-luna', loadedAt: 0 };
+
+/**
+ * Reasoning models (o-series, gpt-5, gpt-6 families) reject a custom
+ * `temperature` (only the default is accepted) and require
+ * `max_completion_tokens` instead of `max_tokens`. Mirrors gptService's
+ * isReasoningModel so the semantic fast-path stays compatible when the
+ * active model is a reasoning model.
+ */
+function isReasoningModel(model) {
+  const m = String(model || '').toLowerCase();
+  return /^(o[0-9](?:-|$)|gpt-5|gpt-6)/.test(m);
+}
 
 async function loadApiKey() {
   const now = Date.now();
   if (now - _parseCfg.loadedAt < 30000 && _parseCfg.apiKey) return;
   try {
     const { prisma } = require('../utils/prismaClient');
-    const setting = await prisma.systemSetting.findUnique({ where: { key: 'openai_api_key' } });
-    if (setting?.value) _parseCfg.apiKey = setting.value;
+    const settings = await prisma.systemSetting.findMany({
+      where: { key: { in: ['openai_api_key', 'openai_model'] } }
+    });
+    const map = Object.fromEntries((settings || []).map(s => [s.key, s.value]));
+    if (map['openai_api_key']) _parseCfg.apiKey = map['openai_api_key'];
+    if (map['openai_model']) _parseCfg.model = map['openai_model'];
     _parseCfg.loadedAt = now;
   } catch { /* use defaults */ }
 }
@@ -18,11 +34,17 @@ async function gptJson(messages, maxTokens = 600) {
   const body = {
     model: _parseCfg.model,
     messages,
-    temperature: 0.0,
-    max_tokens: maxTokens,
     response_format: { type: 'json_object' },
     stream: false
   };
+  if (isReasoningModel(_parseCfg.model)) {
+    // Reasoning models: only default temperature accepted, and they need
+    // max_completion_tokens (not max_tokens).
+    body.max_completion_tokens = maxTokens;
+  } else {
+    body.temperature = 0.0;
+    body.max_tokens = maxTokens;
+  }
   const res = await fetch(OPENAI_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${_parseCfg.apiKey}` },
@@ -97,7 +119,7 @@ Available actions with their rules:
    - groupBy "role" → per-role averages
    - groupBy "test" → per-test averages
 
-3. "count": Count entities. Used for "how many" when not asking for average. Returns single number.
+3. "count": Count entities. Used for "how many" when not asking for average. Returns single number. Set "entity" to what is being counted: "companies", "users", "tests", "assignments", or "reports".
 
 4. "trend": Show CKPI evolution over months. Used for "trend", "evolution", "over time", "progress", "improvement", "getting better".
 
@@ -138,6 +160,7 @@ CRITICAL: Choose "out_of_scope" ONLY if the question truly has nothing to do wit
   },
   "sort": { "field": "score" | "name" | "date" | null, "direction": "asc" | "desc" | null } | null,
   "groupBy": "user" | "test" | "role" | "month" | null,
+  "entity": "companies" | "users" | "tests" | "assignments" | "reports" | null,
   "limit": number | null,
   "reasoning": "Brief explanation (under 20 words)",
   "message": "Friendly guidance for out_of_scope questions" | null,
@@ -252,8 +275,10 @@ function formatAssignments(filtered, plan) {
   })].join('\n');
 }
 
-function executeAgainstSummary(plan, summary) {
-  const assignments = summary.assignments || [];
+function executeAgainstSummary(plan, summary, isAdmin = false) {
+  // Admin summaries expose anonymized rows under aggregatedPatterns and carry no
+  // assignments array, so resolve the working set by scope to avoid empty results.
+  const assignments = isAdmin ? (summary.aggregatedPatterns || []) : (summary.assignments || []);
 
   if (plan.action === 'list_assignments') {
     let filtered = applyFilters(assignments, plan.filters);
@@ -298,6 +323,15 @@ function executeAgainstSummary(plan, summary) {
   }
 
   if (plan.action === 'count') {
+    if (isAdmin) {
+      const m = summary.metrics || {};
+      const e = String(plan.entity || '').toLowerCase();
+      if (e.includes('compan') || e.includes('organization')) return `Count: **${m.totalCompanies ?? 0}** companies`;
+      if (e.includes('user')) return `Count: **${m.totalUsers ?? 0}** users`;
+      if (e.includes('test')) return `Count: **${m.totalTests ?? 0}** tests`;
+      if (e.includes('report') || e.includes('assignment')) return `Count: **${m.totalAssignments ?? 0}** assignments`;
+      return `Count: **${assignments.length}**`;
+    }
     let filtered = applyFilters(assignments, plan.filters);
     return `Count: **${filtered.length}**`;
   }
@@ -483,7 +517,7 @@ async function semanticAnswer(question, summary, isAdmin = false) {
     };
   }
 
-  const answer = executeAgainstSummary(plan, summary);
+  const answer = executeAgainstSummary(plan, summary, isAdmin);
   if (!answer) return null;
 
     return {

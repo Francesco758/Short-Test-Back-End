@@ -1,21 +1,52 @@
 const { prisma } = require('../../utils/prismaClient');
-const { streamChatCompletion, runChatWithTools } = require('../gptService');
+const { streamChatCompletion, runChatWithTools, getActiveModel } = require('../gptService');
 const { generateGlobalSummary } = require('../user/reportService');
 const logger = require('../../utils/logger');
 
-async function getUserReports(companyId) {
+/**
+ * List of report summaries for the company dashboard and the per-user reports
+ * modal.
+ *
+ * This is intentionally a LEAN projection. The previous version `include`d, for
+ * every report, the full test row (including the test's whole `systemPrompt`)
+ * plus every attempt and every answer (the participant/tutor transcript), and
+ * the full user row (including the password hash). For a company with ~100
+ * reports that produced a ~180 MB JSON response and took 40+ seconds; on Vercel
+ * the function was killed and the browser reported a CORS error because the
+ * platform 500 page carries no CORS header. Only the fields the manager UI
+ * actually renders are selected here. The full transcript lives behind the
+ * single-report endpoint (`user-test/:id`).
+ */
+async function getUserReports(companyId, { userId = null, limit = 100 } = {}) {
+  const take = Math.min(Math.max(parseInt(limit, 10) || 100, 1), 1000);
+  const uid = userId ? parseInt(userId, 10) : null;
   return prisma.report.findMany({
-    where: { userTest: { companyId } },
-    include: {
-      userTest: { 
-        include: { 
-          user: true, 
-          test: true,
-          attempts: { include: { answers: true } }
-        } 
+    where: {
+      userTest: {
+        companyId,
+        ...(Number.isFinite(uid) ? { userId: uid } : {})
       }
     },
-    orderBy: { createdAt: 'desc' }
+    select: {
+      id: true,
+      userTestId: true,
+      summary: true,
+      kpis: true,
+      createdAt: true,
+      userTest: {
+        select: {
+          id: true,
+          userId: true,
+          status: true,
+          totalTime: true,
+          completedAt: true,
+          user: { select: { id: true, name: true, email: true } },
+          test: { select: { id: true, title: true } }
+        }
+      }
+    },
+    orderBy: { createdAt: 'desc' },
+    take
   });
 }
 
@@ -23,15 +54,16 @@ async function getUserTestReport(userTestId, companyId) {
   return prisma.report.findFirst({
     where: { userTestId, userTest: { companyId } },
     include: {
-      userTest: { 
-        include: { 
-          user: true, 
-          test: true,
-          attempts: { 
-            include: { answers: true },
-            orderBy: { createdAt: 'desc' }
-          }
-        } 
+      userTest: {
+        select: {
+          id: true,
+          userId: true,
+          status: true,
+          totalTime: true,
+          completedAt: true,
+          user: { select: { id: true, name: true, email: true } },
+          test: { select: { id: true, title: true } }
+        }
       }
     }
   });
@@ -39,63 +71,53 @@ async function getUserTestReport(userTestId, companyId) {
 
 async function getCompanyStats(companyId) {
   const company = await prisma.company.findUnique({ where: { id: companyId }, select: { name: true } });
-  const [userCount, testCount, completedTests, reports] = await Promise.all([
+  // Aggregate in the database. Extracting only `kpis->>'final'` avoids pulling
+  // every report's full kpis JSON to Node (which made this endpoint take ~7s for
+  // a 165-report company and risk the serverless timeout). Semantics match the
+  // previous JS aggregation: only reports with a non-empty summary, a missing
+  // final counts as 0.
+  const [userCount, testCount, completedTests, grouped] = await Promise.all([
     prisma.user.count({ where: { companyId, deletedAt: null } }),
     prisma.userTest.count({ where: { companyId } }),
     prisma.userTest.count({ where: { companyId, status: 'COMPLETED' } }),
-    prisma.report.findMany({
-      where: { userTest: { companyId, status: 'COMPLETED', user: { deletedAt: null } } },
-      include: { 
-        userTest: { 
-          include: { user: true } 
-        } 
-      }
-    })
+    prisma.$queryRaw`
+      SELECT ut."userId" AS "userId",
+             u.name AS name,
+             u.email AS email,
+             SUM(COALESCE((r.kpis->>'final')::float, 0)) AS "totalScore",
+             COUNT(*)::int AS cnt,
+             SUM(COALESCE(ut."totalTime", 0))::float AS "totalTime"
+      FROM "Report" r
+      JOIN "UserTest" ut ON ut.id = r."userTestId"
+      LEFT JOIN "User" u ON u.id = ut."userId"
+      WHERE ut."companyId" = ${companyId}
+        AND ut.status = 'COMPLETED'
+        AND u."deletedAt" IS NULL
+        AND r.summary IS NOT NULL AND r.summary <> ''
+      GROUP BY ut."userId", u.name, u.email
+    `
   ]);
 
-  // Only consider reports with meaningful summaries
-  const meaningful = reports.filter(r => r.summary);
+  const totalReports = grouped.reduce((sum, g) => sum + Number(g.cnt || 0), 0);
+  const totalScore = grouped.reduce((sum, g) => sum + Number(g.totalScore || 0), 0);
+  const totalTime = grouped.reduce((sum, g) => sum + Number(g.totalTime || 0), 0);
 
-  const avgKPI = meaningful.length > 0
-    ? meaningful.reduce((sum, r) => sum + (r.kpis?.final || 0), 0) / meaningful.length
-    : 0;
-  
-  const avgTime = meaningful.length > 0
-    ? meaningful.reduce((sum, r) => sum + (r.userTest.totalTime || 0), 0) / meaningful.length
-    : 0;
-
-  // Get Top Shorters (only from meaningful reports)
-  const userStats = {};
-  meaningful.forEach(r => {
-    const userId = r.userTest.userId;
-    if (!userStats[userId]) {
-      userStats[userId] = { 
-        id: userId, 
-        name: r.userTest.user?.name || r.userTest.user?.email || `User ${userId}`, 
-        totalScore: 0, 
-        count: 0 
-      };
-    }
-    userStats[userId].totalScore += (r.kpis?.final || 0);
-    userStats[userId].count += 1;
-  });
-
-  const topShorters = Object.values(userStats)
-    .map(u => ({
-      id: u.id,
-      name: u.name,
-      avgCKPI: Math.round(u.totalScore / u.count)
+  const topShorters = grouped
+    .map(g => ({
+      id: g.userId,
+      name: g.name || g.email || `User ${g.userId}`,
+      avgCKPI: Number(g.cnt) > 0 ? Math.round(Number(g.totalScore) / Number(g.cnt)) : 0
     }))
     .sort((a, b) => b.avgCKPI - a.avgCKPI);
-  
+
   return {
     userCount,
     testCount,
     completedTests,
     companyName: company?.name || 'Unknown',
     completionRate: testCount > 0 ? (completedTests / testCount) * 100 : 0,
-    avgKPI: Math.round(avgKPI),
-    avgTime: Math.round(avgTime / 60), // Convert to minutes
+    avgKPI: totalReports > 0 ? Math.round(totalScore / totalReports) : 0,
+    avgTime: totalReports > 0 ? Math.round((totalTime / totalReports) / 60) : 0, // Convert to minutes
     topShorters
   };
 }
@@ -105,6 +127,11 @@ async function getCompanyStats(companyId) {
  * Similar to admin version but company-specific
  */
 async function getProblemSolutionOverview(companyId, { from = null, to = null, limit = 10 } = {}) {
+  const { canonicalAggKey } = require('../../utils/clusterKey');
+  // Universal semantic cluster registry (persisted in SystemSetting, no migration).
+  // Resolves paraphrased topics to one canonical cluster across every company.
+  const { loadRegistry } = require('../clusterRegistry');
+  const compRegistry = (await loadRegistry())[String(companyId)] || { problem: {}, solution: {} };
   const whereReport = { userTest: { companyId } };
   if (from || to) {
     whereReport.createdAt = {};
@@ -148,12 +175,21 @@ async function getProblemSolutionOverview(companyId, { from = null, to = null, l
     const sTopic = isReal(da.solution_topic) ? da.solution_topic : isReal(da.solution_cluster) ? da.solution_cluster : null;
     const pKey = isReal(da.problem_key) ? da.problem_key : pTopic ? pTopic.toLowerCase().replace(/\s+/g, '_') : null;
     const sKey = isReal(da.solution_key) ? da.solution_key : sTopic ? sTopic.toLowerCase().replace(/\s+/g, '_') : null;
+
+    // Canonical aggregation key: prefers the semantic clusterId from the universal
+    // registry (merges paraphrases of the same issue into one card), then falls back
+    // to normalised topic, then raw key. Keeps every underlying report. Read-only.
+    const pCluster = pKey ? (compRegistry.problem[pKey] || null) : null;
+    const sCluster = sKey ? (compRegistry.solution[sKey] || null) : null;
+    const pAggKey = (pTopic || pKey) ? canonicalAggKey({ clusterId: pCluster?.clusterId, topic: pTopic, rawKey: pKey }) : null;
+    const sAggKey = (sTopic || sKey) ? canonicalAggKey({ clusterId: sCluster?.clusterId, topic: sTopic, rawKey: sKey }) : null;
     
-    if (pKey) {
-      const a = aggProblems[pKey] || { count: 0, sumFinal: 0, topic: pTopic };
+    if (pAggKey) {
+      const a = aggProblems[pAggKey] || { count: 0, sumFinal: 0, topic: pCluster?.clusterLabel || pTopic || (pKey ? pKey.replace(/_/g, ' ') : null), reports: [] };
       a.count += 1;
       a.sumFinal += final;
-      aggProblems[pKey] = a;
+      if (da.problem_summary) a.reports.push({ id: r.id, summary: da.problem_summary, date: r.createdAt });
+      aggProblems[pAggKey] = a;
 
       // Track by month
       if (!problemsByMonth[month]) problemsByMonth[month] = {};
@@ -164,16 +200,17 @@ async function getProblemSolutionOverview(companyId, { from = null, to = null, l
       problemsByRole[role][pTopic] = (problemsByRole[role][pTopic] || 0) + 1;
     }
     
-    if (sKey) {
-      const a = aggSolutions[sKey] || { 
+    if (sAggKey) {
+      const a = aggSolutions[sAggKey] || { 
         count: 0, 
         sumFinal: 0, 
         sumFeas: 0, 
         sumProact: 0, 
         sumImpact: 0,
-        topic: sTopic,
+        topic: sCluster?.clusterLabel || sTopic || (sKey ? sKey.replace(/_/g, ' ') : null),
         bestExample: null,
-        maxFeas: -1
+        maxFeas: -1,
+        reports: []
       };
       a.count += 1;
       a.sumFinal += final;
@@ -192,17 +229,28 @@ async function getProblemSolutionOverview(companyId, { from = null, to = null, l
         a.bestExample = da.solution_summary || r.summary || null;
       }
       
-      aggSolutions[sKey] = a;
+      a.reports.push({ id: r.id, summary: da.solution_summary || r.summary || 'No description available', date: r.createdAt });
+      aggSolutions[sAggKey] = a;
     }
     
-    if (pKey && sKey) {
-      const matrixKey = `${pKey}__${sKey}`;
+    if (pAggKey && sAggKey) {
+      const matrixKey = `${pAggKey}__${sAggKey}`;
       const a = pairs[matrixKey] || { count: 0, sumFinal: 0, pTopic, sTopic };
       a.count += 1;
       a.sumFinal += final;
       pairs[matrixKey] = a;
     }
   });
+
+  // Full totals computed BEFORE any slice/limit so they are true report counts
+  // regardless of how many categories are displayed. This fixes the dashboard vs
+  // TransforMachine discrepancy that arose because each view used a different
+  // `limit` and previously summed only the sliced top-N.
+  const totalProblemCount = Object.values(aggProblems).reduce((sum, v) => sum + v.count, 0);
+  const totalSolutionCount = Object.values(aggSolutions).reduce((sum, v) => sum + v.count, 0);
+  // Distinct category counts, kept separate from report counts for labeling.
+  const problemCategoryCount = Object.keys(aggProblems).length;
+  const solutionCategoryCount = Object.keys(aggSolutions).length;
 
   const problems = Object.entries(aggProblems)
     .map(([key, v]) => ({ 
@@ -213,8 +261,6 @@ async function getProblemSolutionOverview(companyId, { from = null, to = null, l
     }))
     .sort((a, b) => b.count - a.count)
     .slice(0, limit);
-
-  const totalProblemCount = problems.reduce((sum, p) => sum + p.count, 0);
 
   const solutions = Object.entries(aggSolutions)
     .map(([key, v]) => ({
@@ -231,8 +277,6 @@ async function getProblemSolutionOverview(companyId, { from = null, to = null, l
     .sort((a, b) => b.score - a.score)
     .slice(0, limit);
 
-  const totalSolutionCount = solutions.reduce((sum, s) => sum + s.count, 0);
-
   // Build problem categories with individual reports for accordion display
   const problemCategories = Object.entries(aggProblems)
     .map(([key, v]) => ({
@@ -240,17 +284,7 @@ async function getProblemSolutionOverview(companyId, { from = null, to = null, l
       cluster: v.topic,
       count: v.count,
       avgFinal: Math.round(v.sumFinal / v.count),
-      reports: filtered
-        .filter(r => {
-          const da = r.detailedAnalysis || {};
-          return (da.problem_key || da.problem_cluster) === key && da.problem_summary;
-        })
-        .map(r => ({
-          id: r.id,
-          summary: r.detailedAnalysis.problem_summary,
-          date: r.createdAt
-        }))
-        .sort((a, b) => new Date(b.date) - new Date(a.date))
+      reports: (v.reports || []).slice().sort((a, b) => new Date(b.date) - new Date(a.date))
     }))
     .sort((a, b) => b.count - a.count);
 
@@ -263,20 +297,7 @@ async function getProblemSolutionOverview(companyId, { from = null, to = null, l
       avgFinal: Math.round(v.sumFinal / v.count),
       avgFeasibility: Math.round(v.sumFeas / v.count),
       avgImpact: Math.round((v.sumImpact || 0) / v.count),
-      reports: filtered
-        .filter(r => {
-          const da = r.detailedAnalysis || {};
-          return (da.solution_key || da.solution_cluster) === key && (da.solution_summary || r.summary);
-        })
-        .map(r => {
-          const da = r.detailedAnalysis || {};
-          return {
-            id: r.id,
-            summary: da.solution_summary || r.summary || 'No description available',
-            date: r.createdAt
-          };
-        })
-        .sort((a, b) => new Date(b.date) - new Date(a.date))
+      reports: (v.reports || []).slice().sort((a, b) => new Date(b.date) - new Date(a.date))
     }))
     .map(s => ({ ...s, score: (s.avgImpact || 0) * (s.avgFeasibility || 0) }))
     .sort((a, b) => b.score - a.score);
@@ -288,6 +309,8 @@ async function getProblemSolutionOverview(companyId, { from = null, to = null, l
     solutionCategories,
     totalProblemCount,
     totalSolutionCount,
+    problemCategoryCount,
+    solutionCategoryCount,
     totalReports: filtered.length,
     problemsByMonth,
     problemsByRole,
@@ -445,7 +468,6 @@ You can generate charts or images when they would help visualize the data.${tran
         return await new Promise((resolve, reject) => {
           let answer = '';
           streamChatCompletion({
-            model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
             messages: [
               { role: 'system', content: system },
               ...history,
@@ -466,7 +488,7 @@ You can generate charts or images when they would help visualize the data.${tran
               metadata: {
                 intent: 'transformachine_reasoned',
                 filtersApplied: ['companyId scope'],
-                model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
+                model: getActiveModel(),
                 context: boundedSummary.contextMeta,
                 precomputedSource: deterministic?.answer ? 'deterministic' : semanticDeterministic?.answer ? 'semantic' : null,
                 vectorEnriched: !!vectorHint
@@ -478,7 +500,6 @@ You can generate charts or images when they would help visualize the data.${tran
       }
 
       const { content: answer, toolOutputs } = await runChatWithTools({
-        model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
         messages: [
           { role: 'system', content: system },
           ...history,
@@ -515,7 +536,7 @@ You can generate charts or images when they would help visualize the data.${tran
         metadata: {
           intent: 'transformachine_reasoned',
           filtersApplied: ['companyId scope'],
-          model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
+          model: getActiveModel(),
           context: boundedSummary.contextMeta,
           precomputedSource: deterministic?.answer ? 'deterministic' : semanticDeterministic?.answer ? 'semantic' : null,
           vectorEnriched: !!vectorHint
@@ -527,7 +548,6 @@ You can generate charts or images when they would help visualize the data.${tran
       return new Promise((resolve, reject) => {
         let answer = '';
         streamChatCompletion({
-          model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
           messages: [
             { role: 'system', content: system },
             { role: 'user', content: `${content}\n\nQuestion: ${question}` }
@@ -541,7 +561,7 @@ You can generate charts or images when they would help visualize the data.${tran
             metadata: {
               intent: 'transformachine_reasoned',
               filtersApplied: ['companyId scope'],
-              model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
+              model: getActiveModel(),
               context: boundedSummary.contextMeta,
               precomputedSource: deterministic?.answer ? 'deterministic' : semanticDeterministic?.answer ? 'semantic' : null,
               vectorEnriched: !!vectorHint
@@ -598,7 +618,6 @@ You can generate charts or images when they would help visualize the data.`;
       return await new Promise((resolve, reject) => {
         let answer = '';
         streamChatCompletion({
-          model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
           messages: [
             { role: 'system', content: system },
             ...history,
@@ -619,7 +638,7 @@ You can generate charts or images when they would help visualize the data.`;
             metadata: {
               intent: 'open_query',
               filtersApplied: ['companyId scope'],
-              model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
+              model: getActiveModel(),
               context: boundedSummary.contextMeta,
               vectorEnriched: !!vectorHint
             }
@@ -631,7 +650,6 @@ You can generate charts or images when they would help visualize the data.`;
 
     // Use enhanced GPT service with tools for chart/image generation
     const { content: answer, toolOutputs } = await runChatWithTools({
-      model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
       messages: [
         { role: 'system', content: system },
         ...history,
@@ -667,7 +685,7 @@ You can generate charts or images when they would help visualize the data.`;
       metadata: {
         intent: 'open_query',
         filtersApplied: ['companyId scope'],
-        model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
+        model: getActiveModel(),
         context: boundedSummary.contextMeta,
         vectorEnriched: !!vectorHint
       }
@@ -679,7 +697,6 @@ You can generate charts or images when they would help visualize the data.`;
     return new Promise((resolve, reject) => {
       let answer = '';
       streamChatCompletion({
-        model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: `${content}\n\nQuestion: ${question}` }
@@ -693,7 +710,7 @@ You can generate charts or images when they would help visualize the data.`;
           metadata: {
             intent: 'open_query_fallback',
             filtersApplied: ['companyId scope'],
-            model: process.env.OPENAI_STREAM_MODEL || 'gpt-4o-mini',
+            model: getActiveModel(),
             context: boundedSummary.contextMeta,
             vectorEnriched: !!vectorHint
           }
@@ -734,6 +751,8 @@ const PROMPT_INJECTION_PATTERNS = [
   /developer\s+(message|mode)/i
 ];
 
+const TRANSFORMACHINE_PROMPT_MAX_CHARS = 10000;
+
 /**
  * Sanitize a user-authored TransforMachine prompt so it can be embedded as bounded
  * instructions WITHOUT being able to override the system prompt or escalate privileges.
@@ -746,8 +765,8 @@ function sanitizeBoundedPrompt(prompt) {
   const trimmed = prompt.trim();
   if (!trimmed) return '';
 
-  if (trimmed.length > 2000) {
-    return trimmed.slice(0, 2000);
+  if (trimmed.length > TRANSFORMACHINE_PROMPT_MAX_CHARS) {
+    return trimmed.slice(0, TRANSFORMACHINE_PROMPT_MAX_CHARS);
   }
 
   for (const pattern of PROMPT_INJECTION_PATTERNS) {
